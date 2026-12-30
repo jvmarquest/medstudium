@@ -162,9 +162,14 @@ const AppContent: React.FC = () => {
 
   useEffect(() => {
     supabase.auth.getSession().then(() => setLoadingAuth(false));
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(() => setLoadingAuth(false));
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event: string) => {
+      setLoadingAuth(false);
+      if (event === 'PASSWORD_RECOVERY') {
+        navigate('/redefinir-senha', { replace: true });
+      }
+    });
     return () => subscription.unsubscribe();
-  }, []);
+  }, [navigate]);
 
   // Persistir preferência de tema
   useEffect(() => {
@@ -279,6 +284,7 @@ const AppContent: React.FC = () => {
             <Route path="/" element={!session ? <LandingPage onNavigate={navigateTo} /> : <Navigate to="/inicio" />} />
             <Route path="/entrar" element={!session ? <Auth mode={View.LOGIN} onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/cadastro')} onBack={() => navigate('/')} /> : <Navigate to="/inicio" />} />
             <Route path="/cadastro" element={!session ? <Auth mode={View.SIGNUP} onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/entrar')} onBack={() => navigate('/')} /> : <Navigate to="/inicio" />} />
+            <Route path="/redefinir-senha" element={<Auth mode="recovery" onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/entrar')} onBack={() => navigate('/entrar')} />} />
             <Route path="/termos" element={<LegalPage doc="termos" />} />
             <Route path="/privacidade" element={<LegalPage doc="privacidade" />} />
             <Route path="/reembolso" element={<LegalPage doc="reembolso" />} />

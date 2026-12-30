@@ -103,4 +103,11 @@ export const supabase = isLocalMode
   ? (createLocalSupabaseClient() as any)
   : supabaseConfigError
     ? (createFailClosedClient(supabaseConfigError) as any)
-    : createClient(supabaseUrl, supabaseAnonKey);
+    : createClient(supabaseUrl, supabaseAnonKey, {
+        auth: {
+          persistSession: true,
+          autoRefreshToken: true,
+          detectSessionInUrl: true,
+          flowType: 'pkce',
+        },
+      });

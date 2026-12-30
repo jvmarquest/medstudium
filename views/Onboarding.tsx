@@ -160,29 +160,14 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
 
             // Explicitly specify onConflict: 'user_id' to ensure 1 row per user.
 
-            // --- TRIAL & PROFILE UPDATE START ---
-            // Check if user already has a trial_started_at to avoid resetting
-            const { data: existingProfile } = await supabase
-                .from('profiles')
-                .select('trial_started_at')
-                .eq('id', user.id)
-                .single();
-
+            // --- PROFILE UPDATE START ---
             const now = new Date();
-            const profileUpdate: any = {
+            const profileUpdate = {
                 onboarding_completed: true,
                 onboarding_completed_at: now.toISOString()
             };
 
-            if (!existingProfile?.trial_started_at) {
-                console.log('[onboarding] Starting 7-day free trial');
-                const expireDate = new Date(now);
-                expireDate.setDate(expireDate.getDate() + 7);
-                profileUpdate.trial_started_at = now.toISOString();
-                profileUpdate.trial_expires_at = expireDate.toISOString();
-            }
-
-            // Update PROFILES table with onboarding status
+            // Update PROFILES table with onboarding status (billing/trial columns protected by server trigger)
             console.log('[onboarding] Updating profiles table with:', profileUpdate);
             const { error: profileError } = await supabase.from('profiles').upsert({
                 id: user.id,
@@ -245,20 +230,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
 
             // --- RECONCILIATION: Sanitize Orphaned Themes ---
             console.log('[onboarding] reconciling themes with new specialties...');
-            // Set 'grande_area' to 'Não Categorizado' for themes that have an area NOT in the new list.
             if (specialties.length > 0) {
-                const { error: reconciliationError } = await supabase
-                    .from('themes')
-                    .update({ grande_area: 'Não Categorizado' })
-                    .eq('user_id', user.id)
-                    .not('grande_area', 'in', `(${specialties.map(s => `"${s}"`).join(',')})`); // Using Postgres array syntax for safety if needed, or check supabase syntax support for arrays in .in()/.not()
-
-                // Supabase .not('col', 'in', array) works for simple arrays usually. 
-                // Let's rely on standard .not('grande_area', 'in', specialties).
-                /*
-                  NOTE: Supabase .not('col', 'in', values) expects values to be an array.
-                */
-                // Re-doing the call with standard syntax:
                 const { error: recError } = await supabase
                     .from('themes')
                     .update({ grande_area: 'Não Categorizado' })
