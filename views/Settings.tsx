@@ -13,7 +13,10 @@ import {
   ALL_EXAMS,
   clearExamStrategy,
   loadExamStrategy,
+  MAX_DAILY_QUESTION_GOAL,
+  MIN_DAILY_QUESTION_GOAL,
   resolveExamCalendar,
+  sanitizeDailyQuestionGoal,
   saveExamStrategy,
   type ExamId,
 } from '../lib/examIntelligence';
@@ -43,6 +46,9 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
   const [loading, setLoading] = useState(false);
 
   const [strategyState, setStrategyState] = useState(() => loadExamStrategy());
+  const [dailyGoalDraft, setDailyGoalDraft] = useState(() =>
+    String(loadExamStrategy().dailyQuestionGoal)
+  );
   const fullCalendar = useMemo(() => resolveExamCalendar(ALL_EXAMS), []);
   const selectedCalendar = useMemo(
     () => resolveExamCalendar(strategyState.selectedExams),
@@ -50,11 +56,22 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
   );
 
   useEffect(() => {
-    setStrategyState(loadExamStrategy());
-    return subscribeStudyStoreUpdates(() => {
-      setStrategyState(loadExamStrategy());
-    });
+    const sync = () => {
+      const next = loadExamStrategy();
+      setStrategyState(next);
+      setDailyGoalDraft(String(next.dailyQuestionGoal));
+    };
+    sync();
+    return subscribeStudyStoreUpdates(sync);
   }, [dataVersion]);
+
+  const handleSaveDailyGoal = (rawValue: number | string) => {
+    const sanitized = sanitizeDailyQuestionGoal(rawValue);
+    const nextState = saveExamStrategy({ ...strategyState, dailyQuestionGoal: sanitized });
+    setStrategyState(nextState);
+    setDailyGoalDraft(String(sanitized));
+    showToast(`Meta diária atualizada para ${sanitized} questões/dia!`, 'success');
+  };
 
   const handleToggleTargetExam = async (examId: ExamId) => {
     const current = strategyState.selectedExams;
@@ -546,6 +563,69 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
                     </button>
                   );
                 })}
+              </div>
+            </div>
+
+            <div className="p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="font-medium text-ink dark:text-[#F5F5F7]">
+                    Meta Diária de Questões
+                  </p>
+                  <p className="text-xs text-ink-secondary dark:text-text-muted-dark">
+                    Define o orçamento diário entre revisões (FSRS-5) e novos temas do cronograma
+                  </p>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light tabular-nums">
+                  {strategyState.dailyQuestionGoal} questões/dia
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {[60, 80, 100, 120, 150].map((preset) => {
+                  const active = strategyState.dailyQuestionGoal === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => handleSaveDailyGoal(preset)}
+                      className={`px-3 py-1.5 rounded-full text-xs font-bold border tabular-nums transition-colors ${
+                        active
+                          ? 'bg-primary text-white border-primary shadow-glow-primary'
+                          : 'bg-surface-subtle dark:bg-surface-highlight text-ink-secondary dark:text-text-secondary border-border-light dark:border-border-dark hover:border-primary/40'
+                      }`}
+                    >
+                      {preset} q
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2 max-w-xs">
+                <label htmlFor="daily-goal-input" className="sr-only">
+                  Meta diária personalizada de questões
+                </label>
+                <input
+                  id="daily-goal-input"
+                  type="number"
+                  min={MIN_DAILY_QUESTION_GOAL}
+                  max={MAX_DAILY_QUESTION_GOAL}
+                  step={5}
+                  value={dailyGoalDraft}
+                  onChange={(e) => setDailyGoalDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleSaveDailyGoal(dailyGoalDraft);
+                  }}
+                  className="w-28 h-10 px-3 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:border-primary text-sm font-bold tabular-nums outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleSaveDailyGoal(dailyGoalDraft)}
+                  className="h-10 px-4 rounded-lg bg-primary hover:bg-primary-dark text-white text-xs font-bold transition-colors"
+                >
+                  Salvar meta
+                </button>
               </div>
             </div>
           </div>

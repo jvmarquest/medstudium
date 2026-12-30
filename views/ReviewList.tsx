@@ -19,6 +19,7 @@ import {
 } from '../lib/examIntelligence';
 import {
   buildDailyStudyMission,
+  computeQuestionsDoneToday,
   getSkippedLessonIdsToday,
   skipLessonForToday,
 } from '../lib/guidedStudy';
@@ -62,6 +63,7 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
   const [reviewThemes, setReviewThemes] = useState<Theme[]>([]);
   const [tomorrowThemes, setTomorrowThemes] = useState<Theme[]>([]);
   const [allStudentThemes, setAllStudentThemes] = useState<StudentThemeRow[]>([]);
+  const [questionsDoneToday, setQuestionsDoneToday] = useState(0);
   const [stats, setStats] = useState({ total: 0, completed: 0, remaining: 0 });
   const [userName, setUserName] = useState('Dr.(a)');
   const [greeting, setGreeting] = useState('Bom dia');
@@ -102,13 +104,21 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
     const { data: { session: activeSession } } = await supabase.auth.getSession();
     if (!activeSession) return;
 
+    const localStartOfDay = new Date();
+    localStartOfDay.setHours(0, 0, 0, 0);
+    const startOfDayISO = localStartOfDay.toISOString();
     const todayStr = getLocalDateISO(0);
     const tomorrowStr = getLocalDateISO(1);
 
-    const { data: allThemesData, error: themesError } = await supabase
-      .from('themes')
-      .select('*')
-      .eq('user_id', activeSession.user.id);
+    const [{ data: allThemesData, error: themesError }, { data: todayThemeReviewsData }] =
+      await Promise.all([
+        supabase.from('themes').select('*').eq('user_id', activeSession.user.id),
+        supabase
+          .from('theme_reviews')
+          .select('theme_id, total_questions, created_at')
+          .eq('user_id', activeSession.user.id)
+          .gte('created_at', startOfDayISO),
+      ]);
 
     if (themesError) {
       showToast('Erro ao carregar temas para revisão.', 'error');
@@ -117,6 +127,13 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
 
     const safeAllThemes = (allThemesData || []) as any[];
     setAllStudentThemes(safeAllThemes as StudentThemeRow[]);
+    setQuestionsDoneToday(
+      computeQuestionsDoneToday(
+        safeAllThemes as StudentThemeRow[],
+        (todayThemeReviewsData || []) as any[],
+        todayStr
+      )
+    );
 
     const { data: reviewsToday, error: reviewsTodayError } = await supabase
       .from('reviews')
@@ -216,8 +233,10 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
         strategyState,
         weeklyDays,
         skippedLessonIds: skippedIds,
+        dailyQuestionGoal: strategyState.dailyQuestionGoal,
+        questionsDoneToday,
       }),
-    [allStudentThemes, strategyState, weeklyDays, skippedIds]
+    [allStudentThemes, strategyState, weeklyDays, skippedIds, questionsDoneToday]
   );
 
   const handleSkipSuggestion = (lessonId: string) => {
@@ -505,9 +524,16 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
     }
   };
 
-  const totalMissionItems = stats.total + mission.recommendedNewLessons.length;
-  const percentage = totalMissionItems > 0 ? Math.round((stats.completed / totalMissionItems) * 100) : 0;
-  const minsRemaining = (stats.remaining + mission.recommendedNewLessons.length) * 10;
+  const {
+    dailyQuestionGoal,
+    plannedReviewQuestions,
+    plannedNewQuestions,
+    plannedTotalQuestions,
+    remainingQuestionsToGoal,
+    dailyGoalPercent,
+    dailyGoalReached,
+  } = mission.progress;
+  const minsRemaining = Math.round(plannedTotalQuestions * 1.5);
   const finishObj = new Date();
   finishObj.setMinutes(finishObj.getMinutes() + minsRemaining);
   const finishTime = finishObj.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
@@ -538,15 +564,15 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
               <p className="font-display text-base font-bold text-ink dark:text-[#F5F5F7]">
                 Missão de Hoje (Rota {targetAccuracy}%)
               </p>
-              {minsRemaining > 0 && (
-                <p className="text-xs text-ink-secondary dark:text-text-muted-dark tabular-nums">
-                  Tempo estimado: ~{minsRemaining} min (previsão até {finishTime})
-                </p>
-              )}
+              <p className="text-xs text-ink-secondary dark:text-text-muted-dark tabular-nums">
+                {dailyGoalReached
+                  ? `Meta de ${dailyQuestionGoal} questões batida hoje! ✓`
+                  : `Restam ${remainingQuestionsToGoal} q • ${plannedReviewQuestions} q em revisões + ${plannedNewQuestions} q em novos temas${minsRemaining > 0 ? ` (~${minsRemaining} min, até ${finishTime})` : ''}`}
+              </p>
             </div>
             <div className="flex items-center gap-3">
-              <span className="text-ink-secondary dark:text-text-secondary text-xs font-bold tabular-nums">
-                {stats.completed} concluídas • {mission.recommendedNewLessons.length} novas sugeridas
+              <span className={`text-xs font-bold tabular-nums ${dailyGoalReached ? 'text-[#047857] dark:text-[#34D399]' : 'text-ink-secondary dark:text-text-secondary'}`}>
+                {questionsDoneToday}/{dailyQuestionGoal} questões hoje ({dailyGoalPercent}%)
               </span>
               <button
                 type="button"
@@ -560,8 +586,8 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
           </div>
           <div className="rounded-full bg-surface-subtle dark:bg-surface-highlight overflow-hidden h-2.5 border border-border-light/60 dark:border-border-dark">
             <div
-              className="h-full rounded-full bg-primary transition-all duration-500"
-              style={{ width: `${percentage}%` }}
+              className={`h-full rounded-full transition-all duration-500 ${dailyGoalReached ? 'bg-[#059669] dark:bg-[#34D399]' : 'bg-primary'}`}
+              style={{ width: `${dailyGoalPercent}%` }}
             />
           </div>
         </div>

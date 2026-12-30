@@ -66,6 +66,9 @@ export interface ResolvedExamCalendar {
 export const EXAM_STRATEGY_STORAGE_KEY = 'medstudium_exam_strategy_v2';
 const LEGACY_EXAM_STRATEGY_STORAGE_KEY = 'medstudium_exam_strategy_v1';
 export const ALL_EXAMS: ExamId[] = ['SCMBH', 'FELUMA', 'PSU-MG'];
+export const DEFAULT_DAILY_QUESTION_GOAL = 100;
+export const MIN_DAILY_QUESTION_GOAL = 20;
+export const MAX_DAILY_QUESTION_GOAL = 300;
 
 export interface ExamTopicStat {
   topicKey: string;
@@ -124,6 +127,7 @@ export interface ExamStrategyState {
   completedLessonIds: string[];
   lessonThemeLinks: Record<string, string>;
   targetAccuracy: TargetAccuracy;
+  dailyQuestionGoal: number;
 }
 
 export interface StudentThemeRow {
@@ -139,6 +143,7 @@ export interface StudentThemeRow {
   srs_stability?: number | null;
   srs_difficulty?: number | null;
   srs_lapses?: number | null;
+  data_estudo_inicial?: string | null;
   proxima_revisao?: string | null;
   ultima_revisao?: string | null;
 }
@@ -1187,6 +1192,12 @@ const safeStorage = {
   },
 };
 
+export function sanitizeDailyQuestionGoal(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_DAILY_QUESTION_GOAL;
+  return Math.min(MAX_DAILY_QUESTION_GOAL, Math.max(MIN_DAILY_QUESTION_GOAL, Math.round(n)));
+}
+
 export function createDefaultExamStrategyState(): ExamStrategyState {
   return {
     selectedExams: [...ALL_EXAMS],
@@ -1194,6 +1205,7 @@ export function createDefaultExamStrategyState(): ExamStrategyState {
     completedLessonIds: [],
     lessonThemeLinks: {},
     targetAccuracy: 90,
+    dailyQuestionGoal: DEFAULT_DAILY_QUESTION_GOAL,
   };
 }
 
@@ -1225,6 +1237,7 @@ export function loadExamStrategy(): ExamStrategyState {
                 ? (legacy.lessonThemeLinks as Record<string, string>)
                 : {},
             targetAccuracy: legacy.targetAccuracy === 80 ? 80 : 90,
+            dailyQuestionGoal: sanitizeDailyQuestionGoal(legacy.dailyQuestionGoal),
           };
           saveExamStrategy(migrated);
           safeStorage.removeItem(LEGACY_EXAM_STRATEGY_STORAGE_KEY);
@@ -1259,6 +1272,7 @@ export function loadExamStrategy(): ExamStrategyState {
           ? (parsed.lessonThemeLinks as Record<string, string>)
           : {},
       targetAccuracy,
+      dailyQuestionGoal: sanitizeDailyQuestionGoal(parsed.dailyQuestionGoal),
     };
   } catch {
     return defaults;
@@ -1272,6 +1286,7 @@ export function saveExamStrategy(nextState: ExamStrategyState): ExamStrategyStat
     completedLessonIds: Array.from(new Set(nextState.completedLessonIds || [])),
     lessonThemeLinks: { ...(nextState.lessonThemeLinks || {}) },
     targetAccuracy: nextState.targetAccuracy === 80 ? 80 : 90,
+    dailyQuestionGoal: sanitizeDailyQuestionGoal(nextState.dailyQuestionGoal),
   };
   safeStorage.setItem(EXAM_STRATEGY_STORAGE_KEY, JSON.stringify(normalized));
   notifyLocalDiskChange();

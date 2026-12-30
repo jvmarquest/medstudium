@@ -15,6 +15,7 @@ import {
 import { MEDCOF_TOTAL_BLOCKS } from '../lib/medcofSchedule';
 import {
   buildDailyStudyMission,
+  computeQuestionsDoneToday,
   getSkippedLessonIdsToday,
   skipLessonForToday,
 } from '../lib/guidedStudy';
@@ -48,6 +49,7 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
   const { showToast } = useToast();
 
   const [allStudentThemes, setAllStudentThemes] = useState<StudentThemeRow[]>([]);
+  const [questionsDoneToday, setQuestionsDoneToday] = useState(0);
   const [weeklyDays, setWeeklyDays] = useState(5);
   const [loadingThemes, setLoadingThemes] = useState(true);
 
@@ -107,14 +109,21 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
         const daysPerWeek = profile?.dias_disponiveis_semana || 5;
         setWeeklyDays(daysPerWeek);
 
+        const localStartOfDay = new Date();
+        localStartOfDay.setHours(0, 0, 0, 0);
+        const startOfDayISO = localStartOfDay.toISOString();
         const localDate = new Date();
         localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
         const todayStr = localDate.toISOString().split('T')[0];
 
-        const { data, error: themesError } = await supabase
-          .from('themes')
-          .select('*')
-          .eq('user_id', session.user.id);
+        const [{ data, error: themesError }, { data: todayReviewsData }] = await Promise.all([
+          supabase.from('themes').select('*').eq('user_id', session.user.id),
+          supabase
+            .from('theme_reviews')
+            .select('theme_id, total_questions, created_at')
+            .eq('user_id', session.user.id)
+            .gte('created_at', startOfDayISO),
+        ]);
 
         if (themesError) {
           showToast('Não foi possível carregar seus temas agora. Tente novamente.', 'error');
@@ -123,6 +132,9 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
 
         const rows = (data || []) as StudentThemeRow[];
         setAllStudentThemes(rows);
+        setQuestionsDoneToday(
+          computeQuestionsDoneToday(rows, (todayReviewsData || []) as any[], todayStr)
+        );
 
         const dueTodayData = rows.filter(
           (t) => t.proxima_revisao && t.proxima_revisao <= todayStr
@@ -168,8 +180,10 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
         strategyState,
         weeklyDays,
         skippedLessonIds: skippedIds,
+        dailyQuestionGoal: strategyState.dailyQuestionGoal,
+        questionsDoneToday,
       }),
-    [allStudentThemes, strategyState, weeklyDays, skippedIds]
+    [allStudentThemes, strategyState, weeklyDays, skippedIds, questionsDoneToday]
   );
 
   const primary = mission.primaryAction;
@@ -189,10 +203,14 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
     summary.totalLessonsCount > 0
       ? Math.round((summary.completedLessonsCount / summary.totalLessonsCount) * 100)
       : 0;
-  const newLessonsToday = mission.recommendedNewLessons.slice(0, 3);
+  const newLessonsToday = mission.recommendedNewLessons;
   const reviewsToday = mission.dueReviews;
-  const totalTodayItems =
-    mission.progress.completedTodayCount + newLessonsToday.length + reviewsToday.length;
+  const dailyQuestionGoal = mission.progress.dailyQuestionGoal;
+  const plannedReviewQuestions = mission.progress.plannedReviewQuestions;
+  const plannedNewQuestions = mission.progress.plannedNewQuestions;
+  const remainingQuestionsToGoal = mission.progress.remainingQuestionsToGoal;
+  const dailyGoalPercent = mission.progress.dailyGoalPercent;
+  const dailyGoalReached = mission.progress.dailyGoalReached;
 
   const handlePrimaryAction = () => {
     if (!primary) {
@@ -396,50 +414,46 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
             </div>
           </div>
 
-          {/* KPI 4: Ritmo de Hoje */}
+          {/* KPI 4: Meta Diária de Questões */}
           <div className="rounded-2xl p-4 sm:p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark flex flex-col justify-between gap-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-bold text-ink-secondary dark:text-text-muted-dark uppercase tracking-wider">
-                Ritmo de Hoje
+                Meta Diária
               </span>
               <span
-                className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
-                  loadStatus.label === 'Alta'
-                    ? 'bg-[#FEF2F2] text-[#B91C1C] dark:bg-[#2D1216] dark:text-[#F87171]'
-                    : loadStatus.label === 'Média'
-                      ? 'bg-[#FFFBEB] text-[#B45309] dark:bg-[#2D2008] dark:text-[#FBBF24]'
-                      : 'bg-[#ECFDF5] text-[#047857] dark:bg-[#0B2922] dark:text-[#34D399]'
+                className={`text-[11px] font-bold px-2 py-0.5 rounded-full tabular-nums ${
+                  dailyGoalReached
+                    ? 'bg-[#ECFDF5] text-[#047857] dark:bg-[#0B2922] dark:text-[#34D399]'
+                    : loadStatus.label === 'Alta'
+                      ? 'bg-[#FEF2F2] text-[#B91C1C] dark:bg-[#2D1216] dark:text-[#F87171]'
+                      : 'bg-[#FFFBEB] text-[#B45309] dark:bg-[#2D2008] dark:text-[#FBBF24]'
                 }`}
               >
-                Carga {loadStatus.label}
+                {dailyGoalReached ? 'Meta batida ✓' : `Faltam ${remainingQuestionsToGoal} q`}
               </span>
             </div>
             <p className="font-display text-2xl font-extrabold text-ink dark:text-[#F5F5F7] tabular-nums leading-none">
-              {mission.progress.completedTodayCount}/{totalTodayItems}{' '}
+              {questionsDoneToday}/{dailyQuestionGoal}{' '}
               <span className="text-xs font-semibold text-ink-secondary dark:text-text-muted-dark">
-                concluídos
+                questões
               </span>
             </p>
             <div className="h-2 w-full rounded-full bg-surface-subtle dark:bg-surface-highlight overflow-hidden">
               <div
                 className={`h-full rounded-full transition-all duration-500 ${
-                  loadStatus.label === 'Alta'
-                    ? 'bg-primary'
-                    : loadStatus.label === 'Média'
-                      ? 'bg-[#D97706] dark:bg-[#FBBF24]'
-                      : 'bg-[#059669] dark:bg-[#34D399]'
+                  dailyGoalReached ? 'bg-[#059669] dark:bg-[#34D399]' : 'bg-primary'
                 }`}
-                style={{ width: `${loadStatus.percentage}%` }}
+                style={{ width: `${dailyGoalPercent}%` }}
               />
             </div>
-            <div className="flex items-center gap-2 text-xs font-bold tabular-nums text-ink dark:text-[#F5F5F7]">
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-subtle dark:bg-surface-highlight border border-border-light dark:border-border-dark">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold tabular-nums text-ink dark:text-[#F5F5F7]">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-subtle dark:bg-surface-highlight border border-border-light dark:border-border-dark">
                 <span className="size-1.5 rounded-full bg-primary" aria-hidden="true" />
-                {newLessonsToday.length} {newLessonsToday.length === 1 ? 'novo' : 'novos'}
+                {newLessonsToday.length} {newLessonsToday.length === 1 ? 'novo' : 'novos'} ({plannedNewQuestions}q)
               </span>
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-subtle dark:bg-surface-highlight border border-border-light dark:border-border-dark">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-subtle dark:bg-surface-highlight border border-border-light dark:border-border-dark">
                 <span className="size-1.5 rounded-full bg-[#D97706] dark:bg-[#FBBF24]" aria-hidden="true" />
-                {reviewsToday.length} {reviewsToday.length === 1 ? 'revisão' : 'revisões'}
+                {reviewsToday.length} {reviewsToday.length === 1 ? 'revisão' : 'revisões'} ({plannedReviewQuestions}q)
               </span>
             </div>
           </div>
@@ -658,7 +672,7 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
                 </div>
               </div>
               <span className="px-2.5 py-0.5 rounded-full bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light text-xs font-extrabold tabular-nums">
-                {newLessonsToday.length}
+                {newLessonsToday.length} • {plannedNewQuestions} q
               </span>
             </div>
 
@@ -680,10 +694,18 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
                   verified
                 </span>
                 <p className="text-sm font-bold text-ink dark:text-[#F5F5F7]">
-                  Nenhuma aula nova pendente hoje!
+                  {dailyGoalReached
+                    ? `Meta de ${dailyQuestionGoal} questões batida hoje!`
+                    : reviewsToday.length > 0
+                      ? 'Revisões completam sua meta de hoje!'
+                      : 'Nenhuma aula nova pendente hoje!'}
                 </p>
                 <p className="text-xs text-ink-secondary dark:text-text-muted-dark">
-                  Aproveite para revisar os temas ao lado ou explorar o cronograma.
+                  {dailyGoalReached
+                    ? 'Excelente ritmo! Você pode descansar ou revisar temas atrasados se quiser.'
+                    : reviewsToday.length > 0
+                      ? `Suas revisões ao lado já somam o restante da meta de ${dailyQuestionGoal} questões de hoje.`
+                      : 'Aproveite para revisar os temas ao lado ou explorar o cronograma.'}
                 </p>
               </div>
             ) : (
@@ -723,7 +745,10 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
                           {lesson.title}
                         </h4>
                         <p className="text-xs text-ink-secondary dark:text-text-muted-dark mt-0.5">
-                          {lesson.area}
+                          {lesson.area} •{' '}
+                          <strong className="text-primary-dark dark:text-primary-light tabular-nums">
+                            Meta: {lesson.suggestedQuestions} questões
+                          </strong>
                         </p>
                       </div>
 
@@ -789,7 +814,7 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
                 </div>
               </div>
               <span className="px-2.5 py-0.5 rounded-full bg-[#FFFBEB] dark:bg-[#2D2008] text-[#B45309] dark:text-[#FBBF24] text-xs font-extrabold tabular-nums">
-                {reviewsToday.length}
+                {reviewsToday.length} • {plannedReviewQuestions} q
               </span>
             </div>
 

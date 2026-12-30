@@ -2,6 +2,7 @@ import {
   computeExamStrategy,
   getThemeExamBadge,
   loadExamStrategy,
+  sanitizeDailyQuestionGoal,
   saveExamStrategy,
   type EvaluatedLesson,
   type ExamId,
@@ -71,6 +72,14 @@ export interface DailyStudyProgress {
   targetAccuracy: TargetAccuracy;
   selectedExams: ExamId[];
   currentBlock: number;
+  dailyQuestionGoal: number;
+  questionsDoneToday: number;
+  plannedReviewQuestions: number;
+  plannedNewQuestions: number;
+  plannedTotalQuestions: number;
+  remainingQuestionsToGoal: number;
+  dailyGoalPercent: number;
+  dailyGoalReached: boolean;
 }
 
 export interface DailyStudyMission {
@@ -89,6 +98,8 @@ export interface BuildDailyStudyMissionInput {
   skippedLessonIds?: string[];
   today?: Date;
   maxNewPerDay?: number;
+  dailyQuestionGoal?: number;
+  questionsDoneToday?: number;
 }
 
 export interface CompleteGuidedStudyInput {
@@ -281,10 +292,80 @@ export function clearSkippedLessonsToday(): void {
 }
 
 // ============================================================================
-// 2. MOTOR DA MISSÃO DIÁRIA AUTOMÁTICA (Rota 90% em 1 clique)
+// 2. MOTOR DA MISSÃO DIÁRIA AUTOMÁTICA (Rota 90% + Meta Diária de Questões)
 // ============================================================================
 
 const TIER_WEIGHT: Record<ExamTier, number> = { S: 4, A: 3, B: 2, C: 1 };
+
+/**
+ * Soma as questões efetivamente feitas no dia `dateISO` sem contagem dupla:
+ * - Ignora revisões retroativas cuja `ultima_revisao` do tema não é `dateISO`.
+ * - Inclui temas criados manualmente hoje (`data_estudo_inicial === dateISO`) que não têm linha em `theme_reviews`.
+ */
+export function computeQuestionsDoneToday(
+  themes: StudentThemeRow[],
+  todayThemeReviews: Array<{ theme_id?: string | null; total_questions?: number | null }>,
+  dateISO: string
+): number {
+  const safeThemes = Array.isArray(themes) ? themes : [];
+  const safeReviews = Array.isArray(todayThemeReviews) ? todayThemeReviews : [];
+  const themeById = new Map<string, StudentThemeRow>();
+
+  for (const t of safeThemes) {
+    if (t?.id) themeById.set(String(t.id), t);
+  }
+
+  let total = 0;
+  const countedThemeIds = new Set<string>();
+
+  for (const rev of safeReviews) {
+    const q = Math.max(0, Math.round(Number(rev?.total_questions) || 0));
+    if (q <= 0) continue;
+
+    const themeId = rev?.theme_id ? String(rev.theme_id) : '';
+    const theme = themeId ? themeById.get(themeId) : undefined;
+    if (theme) {
+      const lastRevPart =
+        typeof theme.ultima_revisao === 'string'
+          ? theme.ultima_revisao.trim().split('T')[0]
+          : null;
+      const initPart =
+        typeof theme.data_estudo_inicial === 'string'
+          ? theme.data_estudo_inicial.trim().split('T')[0]
+          : null;
+      // Se foi um registro retroativo (ex.: estudou ontem, registrou hoje), não conta na meta de hoje
+      if (lastRevPart && lastRevPart !== dateISO) {
+        continue;
+      }
+      if (!lastRevPart && initPart && initPart !== dateISO) {
+        continue;
+      }
+      total += q;
+      countedThemeIds.add(themeId);
+    } else {
+      // Fallback seguro caso o tema não esteja no snapshot local
+      total += q;
+    }
+  }
+
+  // Temas manuais cadastrados hoje sem linha em theme_reviews
+  for (const t of safeThemes) {
+    const tid = t?.id ? String(t.id) : '';
+    if (!tid || countedThemeIds.has(tid)) continue;
+    const initPart =
+      typeof t.data_estudo_inicial === 'string'
+        ? t.data_estudo_inicial.trim().split('T')[0]
+        : null;
+    if (initPart !== dateISO) continue;
+    const q = Math.max(0, Math.round(Number(t.total_questoes) || 0));
+    if (q > 0) {
+      total += q;
+      countedThemeIds.add(tid);
+    }
+  }
+
+  return total;
+}
 
 export function buildDailyStudyMission(
   input: BuildDailyStudyMissionInput
@@ -294,10 +375,19 @@ export function buildDailyStudyMission(
   const themes = Array.isArray(input.themes) ? input.themes : [];
   const strategyState = input.strategyState ?? loadExamStrategy();
   const targetAccuracy: TargetAccuracy = strategyState.targetAccuracy === 80 ? 80 : 90;
-  const maxNewPerDay =
+  const dailyQuestionGoal = sanitizeDailyQuestionGoal(
+    input.dailyQuestionGoal ?? strategyState.dailyQuestionGoal
+  );
+  const questionsDoneToday =
+    typeof input.questionsDoneToday === 'number' &&
+    Number.isFinite(input.questionsDoneToday) &&
+    input.questionsDoneToday > 0
+      ? Math.round(input.questionsDoneToday)
+      : 0;
+  const maxNewPerDayCap =
     typeof input.maxNewPerDay === 'number' && Number.isFinite(input.maxNewPerDay) && input.maxNewPerDay >= 0
       ? Math.floor(input.maxNewPerDay)
-      : 3;
+      : 6;
 
   const skippedSet = new Set(input.skippedLessonIds ?? getSkippedLessonIdsToday(today));
 
@@ -412,24 +502,55 @@ export function buildDailyStudyMission(
     return a.title.localeCompare(b.title, 'pt-BR');
   });
 
-  // 2. Novas aulas recomendadas (Cronograma MedCof + Bancas MG)
+  // 2. Orçamento diário de questões (Meta padrão: 100 questões/dia)
+  const remainingQuestionsToGoal = Math.max(0, dailyQuestionGoal - questionsDoneToday);
+  const plannedReviewQuestions = dueReviews.reduce((sum, r) => sum + r.suggestedQuestions, 0);
+  const budgetForNew = Math.max(0, remainingQuestionsToGoal - plannedReviewQuestions);
+
+  // Novas aulas recomendadas (Cronograma MedCof + Bancas MG) ajustadas ao orçamento restante
   const candidates = strategySummary.studyNextQueue.filter(
     (lesson) => !lesson.isCompleted && !lesson.matchedTheme && !skippedSet.has(lesson.id)
   );
 
-  // Teto anti-burnout: se há muitas revisões acumuladas (>= 8), reduz novas aulas para no máx 1
-  let effectiveNewCap = maxNewPerDay;
-  if (dueReviews.length >= 8) {
-    effectiveNewCap = Math.min(maxNewPerDay, 1);
+  const recommendedNewLessons: EvaluatedLesson[] = [];
+  let accumulatedNewQ = 0;
+
+  if (remainingQuestionsToGoal > 0 && budgetForNew > 0 && maxNewPerDayCap > 0) {
+    for (const lesson of candidates) {
+      if (recommendedNewLessons.length >= maxNewPerDayCap) break;
+      if (accumulatedNewQ >= budgetForNew) break;
+
+      const q = Math.max(5, lesson.suggestedQuestions);
+      const remainingForNew = budgetForNew - accumulatedNewQ;
+
+      const fitsBudget =
+        q <= remainingForNew ||
+        (remainingForNew >= 15 && q - remainingForNew <= 10) ||
+        (recommendedNewLessons.length === 0 && budgetForNew >= 10 && q <= budgetForNew + 10);
+
+      if (fitsBudget) {
+        recommendedNewLessons.push(lesson);
+        accumulatedNewQ += q;
+      }
+    }
   }
-  const recommendedNewLessons = candidates.slice(0, effectiveNewCap);
+
+  const plannedNewQuestions = recommendedNewLessons.reduce(
+    (sum, lesson) => sum + lesson.suggestedQuestions,
+    0
+  );
+  const plannedTotalQuestions = plannedReviewQuestions + plannedNewQuestions;
+  const dailyGoalPercent = Math.min(100, Math.round((questionsDoneToday / dailyQuestionGoal) * 100));
+  const dailyGoalReached = questionsDoneToday >= dailyQuestionGoal;
 
   // 3. Ação primária automática (sempre tenta oferecer algo relevante!)
   let primaryAction: DailyPrimaryAction | null = null;
   const topReview = dueReviews[0] ?? null;
   const topLesson = recommendedNewLessons[0] ?? null;
 
-  if (
+  if (dailyGoalReached && dueReviews.length === 0) {
+    primaryAction = null;
+  } else if (
     topReview &&
     (topReview.isOverdue || topReview.tier === 'S' || (topReview.gapToTarget ?? 0) > 0 || !topLesson)
   ) {
@@ -471,6 +592,14 @@ export function buildDailyStudyMission(
       targetAccuracy,
       selectedExams: strategySummary.selectedExams,
       currentBlock: strategySummary.currentBlock,
+      dailyQuestionGoal,
+      questionsDoneToday,
+      plannedReviewQuestions,
+      plannedNewQuestions,
+      plannedTotalQuestions,
+      remainingQuestionsToGoal,
+      dailyGoalPercent,
+      dailyGoalReached,
     },
     strategySummary,
   };

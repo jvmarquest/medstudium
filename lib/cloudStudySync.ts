@@ -3,6 +3,7 @@ import {
   ALL_EXAMS,
   clearExamStrategy,
   loadExamStrategy,
+  sanitizeDailyQuestionGoal,
   saveExamStrategy,
   type ExamId,
   type ExamStrategyState,
@@ -189,6 +190,7 @@ export function mapStrategyToRow(
     completed_lesson_ids: sanitizeStringArray(strategy.completedLessonIds),
     lesson_theme_links: sanitizeLessonLinks(strategy.lessonThemeLinks),
     target_accuracy: strategy.targetAccuracy === 80 ? 80 : 90,
+    daily_question_goal: sanitizeDailyQuestionGoal(strategy.dailyQuestionGoal),
     skipped_date: skipped.date && cleanSkippedIds.length > 0 ? skipped.date : null,
     skipped_lesson_ids: skipped.date && cleanSkippedIds.length > 0 ? cleanSkippedIds : [],
     updated_at: new Date().toISOString(),
@@ -224,6 +226,9 @@ export function mapRowToStrategy(row: Record<string, any>): {
         row.lesson_theme_links ?? row.lessonThemeLinks
       ),
       targetAccuracy,
+      dailyQuestionGoal: sanitizeDailyQuestionGoal(
+        row.daily_question_goal ?? row.dailyQuestionGoal
+      ),
     },
     skippedDate,
     skippedLessonIds: sanitizeStringArray(row.skipped_lesson_ids ?? row.skippedLessonIds),
