@@ -357,8 +357,7 @@ export function computeAchievements(input: AchievementsInput): AchievementsSumma
     completedReviews * 25 +
     completedLessons * 30 +
     masteredThemes * 60 +
-    totalMockExams * 100 +
-    totalFocusMinutes * 1;
+    totalMockExams * 100;
 
   let levelIndex = 0;
   for (let i = 0; i < RESIDENCY_LEVELS.length; i += 1) {
@@ -488,18 +487,6 @@ export function computeAchievements(input: AchievementsInput): AchievementsSumma
         totalMockExams > 0
           ? `Melhor: ${Math.round(bestMockAccuracy)}% / ${targetAccuracy}%`
           : `0/${targetAccuracy}%`,
-    },
-    {
-      id: 'focus_5h',
-      title: 'Foco Profundo',
-      description: 'Acumulou 5 horas reais no Modo Foco',
-      icon: 'timer',
-      earned: totalFocusMinutes >= 300,
-      earnedDate: null,
-      progressCurrent: Math.min(300, totalFocusMinutes),
-      progressTarget: 300,
-      progressPercent: clampProgress(totalFocusMinutes, 300),
-      progressLabel: `${formattedFocusTime} / 5h`,
     },
   ];
 

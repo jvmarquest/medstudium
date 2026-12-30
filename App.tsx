@@ -9,7 +9,6 @@ import Plan from './views/Plan';
 import Analytics from './views/Analytics';
 import Achievements from './views/Achievements';
 import Settings from './views/Settings';
-import FocusMode from './views/FocusMode';
 import AddTheme from './views/AddTheme';
 import ThemeDetails from './views/ThemeDetails';
 import Auth from './views/Auth';
@@ -31,13 +30,6 @@ const ThemeDetailsWrapper: React.FC<{
   const { id } = useParams();
   if (!id) return <Navigate to="/plano" replace />;
   return <ThemeDetails themeId={id} {...props} />;
-};
-
-const FocusModeWrapper: React.FC<{
-  onNavigate: (view: View, themeId?: string) => void;
-  onExit: () => void;
-}> = (props) => {
-  return <FocusMode {...props} />;
 };
 
 // --- AUTH GUARD ---
@@ -191,7 +183,6 @@ const AppContent: React.FC = () => {
         case View.ONBOARDING: navigate('/boas-vindas'); break;
         case View.PREMIUM: navigate('/inicio'); break;
         case View.LANDING: navigate('/entrar'); break;
-        case View.FOCUS: themeId ? navigate(`/foco/${themeId}`) : navigate('/foco'); break;
         default: navigate('/inicio');
       }
     },
@@ -248,9 +239,9 @@ const AppContent: React.FC = () => {
             <Route path="/boas-vindas" element={<RequireAuth><Onboarding onNavigate={navigateTo} /></RequireAuth>} />
             <Route path="/premium" element={<Navigate to="/inicio" replace />} />
 
-            {/* Focus Mode */}
-            <Route path="/foco/:id" element={<RequireAuth><FocusModeWrapper onNavigate={navigateTo} onExit={handleGoBack} /></RequireAuth>} />
-            <Route path="/foco" element={<RequireAuth><FocusModeWrapper onNavigate={navigateTo} onExit={handleGoBack} /></RequireAuth>} />
+            {/* Legacy Focus Mode Redirects */}
+            <Route path="/foco/:id" element={<Navigate to="/inicio" replace />} />
+            <Route path="/foco" element={<Navigate to="/inicio" replace />} />
 
             {/* Catch All */}
             <Route path="*" element={<Navigate to="/" replace />} />

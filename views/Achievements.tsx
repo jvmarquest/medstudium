@@ -250,9 +250,8 @@ const Achievements: React.FC<Props> = ({ onNavigate, onHistory }) => {
                     XP real: <strong className="text-white/90">+2</strong> por questão,{' '}
                     <strong className="text-white/90">+25</strong> por revisão,{' '}
                     <strong className="text-white/90">+30</strong> por aula MedCof,{' '}
-                    <strong className="text-white/90">+60</strong> por tema dominado,{' '}
-                    <strong className="text-white/90">+100</strong> por simulado e{' '}
-                    <strong className="text-white/90">+1</strong> por min no Modo Foco.
+                    <strong className="text-white/90">+60</strong> por tema dominado e{' '}
+                    <strong className="text-white/90">+100</strong> por simulado.
                   </p>
                 </div>
               </section>
@@ -269,15 +268,6 @@ const Achievements: React.FC<Props> = ({ onNavigate, onHistory }) => {
                       val: summary.totalQuestions.toLocaleString('pt-BR'),
                       icon: 'quiz',
                       hint: null,
-                    },
-                    {
-                      label: 'Horas de Foco',
-                      val: summary.formattedFocusTime,
-                      icon: 'timer',
-                      hint:
-                        summary.totalFocusMinutes === 0
-                          ? { label: 'Iniciar foco', action: () => onNavigate(View.FOCUS) }
-                          : null,
                     },
                     {
                       label: 'Temas Dominados',

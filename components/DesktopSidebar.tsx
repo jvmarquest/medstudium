@@ -154,20 +154,6 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({ currentView, onN
           )}
           <button
             type="button"
-            onClick={() => onNavigate(View.FOCUS)}
-            aria-label="Modo Foco"
-            title={sidebarCollapsed ? 'Modo Foco' : undefined}
-            className={`w-full flex items-center rounded-xl transition-colors text-ink-secondary dark:text-text-secondary hover:bg-surface-subtle dark:hover:bg-surface-highlight hover:text-ink dark:hover:text-[#F5F5F7] font-medium ${
-              sidebarCollapsed ? 'justify-center p-2.5' : 'gap-3 px-3 py-2'
-            }`}
-          >
-            <span className="material-symbols-outlined text-[20px] shrink-0" aria-hidden="true">
-              timer
-            </span>
-            {!sidebarCollapsed && <span className="text-sm truncate">Modo Foco</span>}
-          </button>
-          <button
-            type="button"
             onClick={() => onNavigate(View.ADD_THEME)}
             aria-current={currentView === View.ADD_THEME ? 'page' : undefined}
             aria-label="Novo Tema"

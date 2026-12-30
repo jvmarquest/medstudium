@@ -348,8 +348,8 @@ const LandingPage: React.FC<LandingPageProps> = ({ onNavigate }) => {
                             },
                             {
                                 icon: <Search className="text-purple-500" aria-hidden="true" />,
-                                title: 'Modo Foco Integrado',
-                                desc: 'Cronômetro Pomodoro e checklist com seus temas pendentes em uma tela sem distrações.'
+                                title: 'Simulados & Provas Antigas',
+                                desc: 'Registre simulados semanais e acompanhe sua evolução real rumo à meta de 90% de acerto.'
                             },
                             {
                                 icon: <ShieldCheck className="text-red-500" aria-hidden="true" />,
@@ -467,7 +467,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onNavigate }) => {
                                 {[
                                     'Temas e revisões ilimitados',
                                     'Analytics completo por grande área',
-                                    'Modo Foco Pomodoro integrado',
+                                    'Simulados semanais integrados',
                                     'Sincronização em nuvem',
                                     'Suporte prioritário',
                                     'Recursos de tutor com IA (em breve)',

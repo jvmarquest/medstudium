@@ -256,16 +256,6 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
         <div className="hidden sm:flex items-center gap-2">
           <button
             type="button"
-            onClick={() => onNavigate(View.FOCUS)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border-light dark:border-border-dark bg-surface-subtle/60 dark:bg-surface-highlight/60 hover:border-primary/40 text-xs font-bold text-ink dark:text-[#F5F5F7] transition-colors"
-          >
-            <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-              timer
-            </span>
-            <span>Modo Foco</span>
-          </button>
-          <button
-            type="button"
             onClick={handleOpenWeekMockModal}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-primary hover:bg-primary-dark text-white text-xs font-bold shadow-glow-primary transition-colors"
           >
@@ -565,16 +555,6 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
                     play_circle
                   </span>
                   {primary?.kind === 'review' ? 'Revisar Agora' : 'Estudar e Registrar Agora'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigate(View.FOCUS)}
-                  className="px-5 py-3 rounded-xl font-display font-bold text-xs bg-white/10 hover:bg-white/15 text-white border border-white/15 flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                    timer
-                  </span>
-                  Modo Foco
                 </button>
               </div>
             </div>
