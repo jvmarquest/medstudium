@@ -1,11 +1,11 @@
-
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import { supabase } from '../supabase';
 import { Session } from '@supabase/supabase-js';
 import { isUserPremium } from '../lib/premiumUtils';
 
-interface UserProfile {
+export interface UserProfile {
     nome?: string;
+    sexo?: string | null;
     data_prova?: string;
     dias_disponiveis_semana?: number;
     especialidades?: string[];
@@ -28,6 +28,7 @@ interface Subscription {
 interface UserContextData {
     profile: UserProfile | null;
     loading: boolean;
+    profileError: string | null;
     refreshProfile: () => Promise<void>;
     session: Session | null;
     dataVersion: number;
@@ -40,6 +41,7 @@ interface UserContextData {
 const UserContext = createContext<UserContextData>({
     profile: null,
     loading: true,
+    profileError: null,
     refreshProfile: async () => { },
     session: null,
     dataVersion: 0,
@@ -49,162 +51,155 @@ const UserContext = createContext<UserContextData>({
     trialExpiresAt: null,
 });
 
+const parseSpecialties = (raw: unknown): string[] => {
+    if (Array.isArray(raw)) {
+        return raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+    }
+    if (typeof raw === 'string') {
+        try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+                return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+            }
+        } catch {
+            return [];
+        }
+    }
+    return [];
+};
+
 export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const [profile, setProfile] = useState<UserProfile | null>(null);
     const [session, setSession] = useState<Session | null>(null);
     const [subscription, setSubscription] = useState<Subscription | null>(null);
     const [loading, setLoading] = useState(true);
-
+    const [profileError, setProfileError] = useState<string | null>(null);
     const [trialExpiresAt, setTrialExpiresAt] = useState<string | null>(null);
+    const lastFocusRefreshRef = useRef<number>(0);
 
-    // Derived premium status
-    // Derived premium status
-    // Derived premium status
-    // Derived premium status
     const isPremium = React.useMemo(() => {
-        // Use Centralized Helper
-        // Fail-safe: Check subscription table directly
-        const result = isUserPremium(profile);
-
-        console.log("[UserContext] Premium Check (Helper):", {
-            result,
-            plan: profile?.plan
-        });
-
-        return result;
-    }, [profile, subscription]);
+        return isUserPremium(profile);
+    }, [profile]);
 
     const fetchProfile = useCallback(async (currentSession: Session | null) => {
         if (!currentSession?.user) {
             setProfile(null);
             setSubscription(null);
             setTrialExpiresAt(null);
+            setProfileError(null);
             setLoading(false);
             return;
         }
 
         try {
+            setProfileError(null);
             const userId = currentSession.user.id;
 
             // 1. Fetch Core Profile
-            let { data: coreProfile, error: profileError } = await supabase
+            let { data: coreProfile, error: coreError } = await supabase
                 .from('profiles')
                 .select('*')
                 .eq('id', userId)
                 .maybeSingle() as any;
 
+            if (coreError && import.meta.env.DEV) {
+                console.warn('[UserContext] Error fetching profile:', coreError.message);
+            }
+
             // 2. Auto-create Profile if missing
-            if (!coreProfile && !profileError) {
-                console.log('[UserContext] Profile missing, creating default...');
+            if (!coreProfile && !coreError) {
                 const { data: newProfile, error: createError } = await supabase
                     .from('profiles')
                     .insert({
                         id: userId,
                         onboarding_completed: false,
-                        // trial logic handled elsewhere or triggers
                     })
-                    .select('trial_expires_at, onboarding_completed')
+                    .select('trial_expires_at, onboarding_completed, plan, subscription_status, is_premium, current_period_end, trial_started_at')
                     .single();
 
                 if (createError) {
-                    console.error('[UserContext] Failed to create profile:', createError);
-                    // If we can't create a profile, it might be an orphaned session (user deleted).
-                    // Verify auth status against server to be sure.
                     const { error: authError } = await supabase.auth.getUser();
                     if (authError) {
-                        console.warn('[UserContext] User invalid on server, signing out.');
                         await supabase.auth.signOut();
                         setSession(null);
+                        setLoading(false);
                         return;
                     }
+                    if (import.meta.env.DEV) {
+                        console.error('[UserContext] Failed to create profile:', createError.message);
+                    }
+                    setProfileError('Não foi possível carregar seu perfil.');
                 } else {
                     coreProfile = newProfile;
                 }
+            } else if (coreError) {
+                setProfileError('Não foi possível carregar seu perfil.');
             }
 
             // 3. Update State from Core Profile
-            if (coreProfile?.trial_expires_at) {
-                setTrialExpiresAt(coreProfile.trial_expires_at);
-            } else {
-                setTrialExpiresAt(null);
-            }
-
+            setTrialExpiresAt(coreProfile?.trial_expires_at || null);
             const isOnboardingCompleted = coreProfile?.onboarding_completed === true;
 
-            // 4. Fetch User Preferences (Legacy/Extended Data)
-            const { data, error } = await supabase
+            // 4. Fetch User Preferences
+            const { data } = await supabase
                 .from('user_preferences')
                 .select('*')
                 .eq('user_id', userId)
                 .maybeSingle();
 
             if (data) {
-                // ... (Parsing logic)
-                let parsedSpecialties: string[] = [];
-                if (Array.isArray(data.especialidades)) {
-                    parsedSpecialties = data.especialidades;
-                } else if (typeof data.especialidades === 'string') {
-                    try {
-                        parsedSpecialties = JSON.parse(data.especialidades);
-                        if (!Array.isArray(parsedSpecialties)) parsedSpecialties = [];
-                    } catch (e) {
-                        parsedSpecialties = [];
-                    }
-                }
-
+                const parsedSpecialties = parseSpecialties(data.especialidades);
                 let parsedDate = data.data_prova;
-                if (parsedDate && parsedDate.includes('T')) {
+                if (typeof parsedDate === 'string' && parsedDate.includes('T')) {
                     parsedDate = parsedDate.split('T')[0];
                 }
 
-                const finalProfile = {
+                const finalProfile: UserProfile = {
                     ...data,
                     especialidades: parsedSpecialties,
                     data_prova: parsedDate,
-                    onboarding_completed: isOnboardingCompleted || (data.onboarding_completed === true),
-                    // CRITICAL FIX: Merge Core Profile Data (Plan, Status)
-                    // otherwise these are lost if user_preferences exists
-                    // CRITICAL FIX: Merge Core Profile Data (Plan, Status)
-                    // otherwise these are lost if user_preferences exists
-                    plan: (coreProfile?.plan || 'free') as any,
+                    onboarding_completed: isOnboardingCompleted || data.onboarding_completed === true,
+                    plan: (coreProfile?.plan || 'free') as UserProfile['plan'],
                     subscription_status: coreProfile?.subscription_status || 'free',
                     is_premium: coreProfile?.is_premium || false,
-                    // Ensure we are passing the date from coreProfile
-                    current_period_end: coreProfile?.current_period_end,
-                    trial_expires_at: coreProfile?.trial_expires_at
+                    current_period_end: coreProfile?.current_period_end ?? null,
+                    trial_expires_at: coreProfile?.trial_expires_at ?? null,
+                    trial_started_at: coreProfile?.trial_started_at ?? null,
                 };
 
-                console.log('[UserContext] Deep Log:', {
-                    corePlan: coreProfile?.plan,
-                    prefPlan: (data as any).plan, // legacy check
-                    finalPlan: finalProfile.plan,
-                    premium: finalProfile.is_premium
-                });
-
-                // Sync Name logic ...
-                if (!finalProfile.nome && (currentSession.user.user_metadata?.full_name || currentSession.user.user_metadata?.name)) {
-                    const nameToSave = currentSession.user.user_metadata.full_name || currentSession.user.user_metadata.name;
-                    supabase.from('user_preferences').update({ nome: nameToSave }).eq('user_id', userId).then();
-                    setProfile({ ...finalProfile, nome: nameToSave });
+                const metaName = currentSession.user.user_metadata?.full_name || currentSession.user.user_metadata?.name;
+                if (!finalProfile.nome && typeof metaName === 'string' && metaName.trim()) {
+                    const { error: syncErr } = await supabase
+                        .from('user_preferences')
+                        .update({ nome: metaName.trim() })
+                        .eq('user_id', userId);
+                    if (syncErr && import.meta.env.DEV) {
+                        console.warn('[UserContext] Failed to sync name:', syncErr.message);
+                    }
+                    setProfile({ ...finalProfile, nome: metaName.trim() });
                 } else {
                     setProfile(finalProfile);
                 }
             } else {
-                // Default Profile logic
                 const defaultProfile: UserProfile = {
                     onboarding_completed: isOnboardingCompleted,
-                    plan: coreProfile?.plan as any || 'free',
+                    plan: (coreProfile?.plan || 'free') as UserProfile['plan'],
                     subscription_status: coreProfile?.subscription_status || 'free',
                     is_premium: coreProfile?.is_premium || false,
-                    trial_expires_at: coreProfile?.trial_expires_at,
-                    trial_started_at: coreProfile?.trial_started_at,
-                    current_period_end: coreProfile?.current_period_end
+                    trial_expires_at: coreProfile?.trial_expires_at ?? null,
+                    trial_started_at: coreProfile?.trial_started_at ?? null,
+                    current_period_end: coreProfile?.current_period_end ?? null,
                 };
 
-                if (currentSession.user.user_metadata?.full_name || currentSession.user.user_metadata?.name) {
-                    const nameToSave = currentSession.user.user_metadata.full_name || currentSession.user.user_metadata.name;
-                    supabase.from('user_preferences').upsert({ user_id: userId, nome: nameToSave }).then();
-                    defaultProfile.nome = nameToSave;
+                const metaName = currentSession.user.user_metadata?.full_name || currentSession.user.user_metadata?.name;
+                if (typeof metaName === 'string' && metaName.trim()) {
+                    const { error: upsertErr } = await supabase
+                        .from('user_preferences')
+                        .upsert({ user_id: userId, nome: metaName.trim() });
+                    if (upsertErr && import.meta.env.DEV) {
+                        console.warn('[UserContext] Failed to upsert default name:', upsertErr.message);
+                    }
+                    defaultProfile.nome = metaName.trim();
                 }
                 setProfile(defaultProfile);
             }
@@ -216,14 +211,12 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 .eq('user_id', userId)
                 .maybeSingle();
 
-            if (subData) {
-                setSubscription(subData);
-            } else {
-                setSubscription(null);
-            }
-
+            setSubscription(subData || null);
         } catch (err) {
-            console.error('Error fetching data:', err);
+            if (import.meta.env.DEV) {
+                console.error('[UserContext] Error fetching data:', err);
+            }
+            setProfileError('Erro ao sincronizar dados da conta.');
         } finally {
             setLoading(false);
         }
@@ -232,7 +225,7 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const [dataVersion, setDataVersion] = useState(0);
 
     const refreshUserData = useCallback(async () => {
-        setLoading(true); // Force loading state for UI feedback
+        setLoading(true);
         setDataVersion(prev => prev + 1);
         try {
             const { data: { session: currentSession } } = await supabase.auth.getSession();
@@ -242,68 +235,89 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 setLoading(false);
             }
         } catch (e) {
-            console.error(e);
+            if (import.meta.env.DEV) {
+                console.error('[UserContext] refreshUserData error:', e);
+            }
             setLoading(false);
         }
     }, [fetchProfile]);
 
-    const refreshProfile = async () => {
+    const refreshProfile = useCallback(async () => {
         await refreshUserData();
-    };
+    }, [refreshUserData]);
 
     useEffect(() => {
-        // 1. Auth Listener
-        supabase.auth.getSession().then(({ data: { session } }) => {
-            setSession(session);
-            fetchProfile(session);
+        let mounted = true;
+        supabase.auth.getSession().then(({ data: { session: initSession } }) => {
+            if (!mounted) return;
+            setSession(initSession);
+            fetchProfile(initSession);
         });
 
-        const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-            setSession(session);
-            fetchProfile(session);
+        const { data: { subscription: authSub } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+            if (!mounted) return;
+            setSession(nextSession);
+            fetchProfile(nextSession);
         });
 
-        // 2. Realtime Listener (Auto-update on DB Change)
-        let channel: any = null;
-        if (session?.user) {
-            channel = supabase
-                .channel(`public:profiles:${session.user.id}`)
-                .on(
-                    'postgres_changes',
-                    {
-                        event: 'UPDATE',
-                        schema: 'public',
-                        table: 'profiles',
-                        filter: `id=eq.${session.user.id}`,
-                    },
-                    (payload) => {
-                        console.log('[UserContext] Realtime Update:', payload);
-                        fetchProfile(session);
-                    }
-                )
-                .subscribe();
-        }
-
-        // 3. Window Focus Listener (Auto-update on Tab Switch)
-        const handleFocus = () => {
-            if (session) {
-                console.log('[UserContext] Window Focus - Refreshing Profile');
-                fetchProfile(session);
-            }
+        return () => {
+            mounted = false;
+            authSub.unsubscribe();
         };
+    }, [fetchProfile]);
+
+    useEffect(() => {
+        const userId = session?.user?.id;
+        if (!userId || !session) return;
+
+        const channel = supabase
+            .channel(`public:profiles:${userId}`)
+            .on(
+                'postgres_changes',
+                {
+                    event: 'UPDATE',
+                    schema: 'public',
+                    table: 'profiles',
+                    filter: `id=eq.${userId}`,
+                },
+                () => {
+                    fetchProfile(session);
+                }
+            )
+            .subscribe();
+
+        const handleFocus = () => {
+            if (document.visibilityState && document.visibilityState !== 'visible') return;
+            const now = Date.now();
+            // Throttle de 30s para evitar tempestade de requisições ao alternar abas
+            if (now - lastFocusRefreshRef.current < 30000) return;
+            lastFocusRefreshRef.current = now;
+            fetchProfile(session);
+        };
+
         window.addEventListener('visibilitychange', handleFocus);
         window.addEventListener('focus', handleFocus);
 
         return () => {
-            subscription.unsubscribe();
-            if (channel) supabase.removeChannel(channel);
+            supabase.removeChannel(channel);
             window.removeEventListener('visibilitychange', handleFocus);
             window.removeEventListener('focus', handleFocus);
         };
-    }, [fetchProfile, session?.user?.id]);
+    }, [fetchProfile, session]);
 
     return (
-        <UserContext.Provider value={{ profile, loading, refreshProfile, session, dataVersion, refreshUserData, subscription, isPremium, trialExpiresAt }}>
+        <UserContext.Provider value={{
+            profile,
+            loading,
+            profileError,
+            refreshProfile,
+            session,
+            dataVersion,
+            refreshUserData,
+            subscription,
+            isPremium,
+            trialExpiresAt,
+        }}>
             {children}
         </UserContext.Provider>
     );

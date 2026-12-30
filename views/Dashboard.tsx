@@ -1,26 +1,67 @@
-
-import React, { useState, useEffect } from 'react';
-import { View, Theme } from '../types';
-import { Navbar } from '../components/Layout';
+import React, { useState, useEffect, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { View } from '../types';
+import { Navbar, Header } from '../components/Layout';
 import { PageLayout } from '../components/PageLayout';
 import { supabase } from '../supabase';
 import { useUser } from '../contexts/UserContext';
+import {
+  loadExamStrategy,
+  resolveExamCalendar,
+  type EvaluatedLesson,
+  type PrevalenceLevel,
+  type StudentThemeRow,
+} from '../lib/examIntelligence';
+import { MEDCOF_TOTAL_BLOCKS } from '../lib/medcofSchedule';
+import {
+  buildDailyStudyMission,
+  getSkippedLessonIdsToday,
+  skipLessonForToday,
+} from '../lib/guidedStudy';
+import { GuidedStudyModal } from '../components/strategy/GuidedStudyModal';
+import { PrevalenceBadge } from '../components/strategy/PrevalenceBadge';
+import { MockExamModal } from '../components/exams/MockExamModal';
+import { UpgradeModal } from '../components/UpgradeModal';
+import { useToast } from '../components/Toast';
+import {
+  computeMockExamStats,
+  loadMockExams,
+  type AddMockExamInput,
+  type MockExamEntry,
+} from '../lib/mockExams';
 
 interface Props {
   onNavigate: (view: View, themeId?: string) => void;
   onHistory: () => void;
 }
 
-const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
-  const { profile, session, dataVersion } = useUser();
-  const [timeLeft, setTimeLeft] = useState({ days: 0, hours: 0, minutes: 0, seconds: 0 });
-  const [examDateStr, setExamDateStr] = useState<string | null>(null);
-  const [todayThemes, setTodayThemes] = useState<Theme[]>([]);
+const EXAM_CHIP_STYLES: Record<PrevalenceLevel, string> = {
+  alta: 'bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light border-primary/30',
+  media: 'bg-[#FFFBEB] dark:bg-[#2D2008] text-[#B45309] dark:text-[#FBBF24] border-[#D97706]/30',
+  baixa: 'bg-surface-subtle dark:bg-surface-highlight text-ink-secondary dark:text-text-secondary border-border-light dark:border-border-dark',
+  irrelevante: 'bg-transparent text-ink-secondary/80 dark:text-text-muted-dark border-dashed border-border-light dark:border-border-dark',
+};
 
-  // Load State
+const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
+  const navigate = useNavigate();
+  const { profile, session, dataVersion, refreshUserData } = useUser();
+  const { showToast } = useToast();
+
+  const [allStudentThemes, setAllStudentThemes] = useState<StudentThemeRow[]>([]);
+  const [weeklyDays, setWeeklyDays] = useState(5);
+  const [loadingThemes, setLoadingThemes] = useState(true);
+
   const [loadStatus, setLoadStatus] = useState({ label: 'Nenhuma', percentage: 0 });
   const [userName, setUserName] = useState('Doutor(a)');
   const [greeting, setGreeting] = useState('Olá,');
+
+  const [strategyState, setStrategyState] = useState(() => loadExamStrategy());
+  const [skippedIds, setSkippedIds] = useState<string[]>(() => getSkippedLessonIdsToday());
+  const [guidedLesson, setGuidedLesson] = useState<EvaluatedLesson | null>(null);
+  const [showUpgradeModal, setShowUpgradeModal] = useState(false);
+  const [mockExams, setMockExams] = useState<MockExamEntry[]>(() => loadMockExams());
+  const [mockModalOpen, setMockModalOpen] = useState(false);
+  const [mockPreset, setMockPreset] = useState<Partial<AddMockExamInput> | null>(null);
 
   const updateGreeting = () => {
     const hour = new Date().getHours();
@@ -31,286 +72,852 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
 
   useEffect(() => {
     const fetchData = async () => {
-      // 1. User Data from Context
-      if (profile) {
-        if (profile.data_prova) setExamDateStr(profile.data_prova);
+      setLoadingThemes(true);
+      try {
+        const formatName = (fullName: string, gender: string | null) => {
+          const cleanName = fullName.replace(/^(Dr\.|Dra\.|Mr\.|Mrs\.|Ms\.)\s+/i, '').trim();
+          const parts = cleanName.split(/\s+/);
+          const prefix = gender === 'F' ? 'Dra.' : 'Dr.';
+          if (parts.length === 0 || (parts.length === 1 && parts[0] === '')) return prefix;
+          if (parts.length >= 2) return `${prefix} ${parts[0]} ${parts[1]}`;
+          return `${prefix} ${parts[0]}`;
+        };
+
+        let finalName = 'Dr.(a)';
+        const gender = profile?.sexo || null;
+        if (profile?.nome) finalName = formatName(profile.nome, gender);
+        else if (session?.user?.user_metadata?.full_name) {
+          finalName = formatName(session.user.user_metadata.full_name, gender);
+        } else if (session?.user?.user_metadata?.name) {
+          finalName = formatName(session.user.user_metadata.name, gender);
+        }
+        setUserName(finalName);
+
+        if (!session?.user) return;
+
+        const { data: prefs } = await supabase
+          .from('user_preferences')
+          .select('dias_disponiveis_semana, sexo')
+          .eq('user_id', session.user.id)
+          .maybeSingle();
+
+        const daysPerWeek = prefs?.dias_disponiveis_semana || 5;
+        setWeeklyDays(daysPerWeek);
+
+        const localDate = new Date();
+        localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
+        const todayStr = localDate.toISOString().split('T')[0];
+
+        const { data } = await supabase
+          .from('themes')
+          .select('*')
+          .eq('user_id', session.user.id);
+
+        const rows = (data || []) as StudentThemeRow[];
+        setAllStudentThemes(rows);
+
+        const dueTodayData = rows.filter(
+          (t) => t.proxima_revisao && t.proxima_revisao <= todayStr
+        );
+
+        let totalWeight = 0;
+        dueTodayData.forEach((t) => {
+          if (t.dificuldade === 'Fácil') totalWeight += 1;
+          else if (t.dificuldade === 'Médio') totalWeight += 2;
+          else totalWeight += 3;
+        });
+
+        const dailyCapacity = Math.max(1, daysPerWeek * 3);
+        const percentage = Math.round((totalWeight / dailyCapacity) * 100);
+        let label = 'Baixa';
+        if (totalWeight === 0) label = 'Nenhuma';
+        else if (totalWeight >= 7) label = 'Alta';
+        else if (totalWeight >= 4) label = 'Média';
+        setLoadStatus({ label, percentage: Math.min(percentage, 100) });
+      } finally {
+        setLoadingThemes(false);
       }
-
-      const formatName = (fullName: string, gender: string | null) => {
-        // Remove existing titles to avoid duplication
-        const cleanName = fullName.replace(/^(Dr\.|Dra\.|Mr\.|Mrs\.|Ms\.)\s+/i, '').trim();
-        const parts = cleanName.split(/\s+/);
-
-        const prefix = gender === 'F' ? 'Dra.' : 'Dr.';
-
-        if (parts.length === 0 || (parts.length === 1 && parts[0] === '')) return prefix;
-        if (parts.length >= 2) return `${prefix} ${parts[0]} ${parts[1]}`;
-        return `${prefix} ${parts[0]}`;
-      };
-
-      let finalName = 'Dr.';
-      let gender: string | null = null;
-      if (profile?.sexo) gender = profile.sexo;
-
-      if (profile?.nome) {
-        finalName = formatName(profile.nome, gender);
-      } else if (session?.user?.user_metadata?.full_name) {
-        finalName = formatName(session.user.user_metadata.full_name, gender);
-      } else if (session?.user?.user_metadata?.name) {
-        finalName = formatName(session.user.user_metadata.name, gender);
-      }
-      setUserName(finalName);
-
-      if (!session?.user) return;
-
-      const { data: prefs } = await supabase
-        .from('user_preferences')
-        .select('dias_disponiveis_semana, sexo')
-        .eq('user_id', session.user.id)
-        .single();
-
-      let weeklyDays = 5;
-      if (prefs?.dias_disponiveis_semana) weeklyDays = prefs.dias_disponiveis_semana;
-
-
-      // 2. Fetch Today's Themes
-      // Fix: Use Local Time for "Today" to avoid timezone issues late at night
-      const localDate = new Date();
-      localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
-      const todayStr = localDate.toISOString().split('T')[0];
-
-      const { data, error } = await supabase
-        .from('themes')
-        .select('*')
-        .eq('user_id', session.user.id)
-        .lte('proxima_revisao', todayStr); // Changed from eq to lte to include OVERDUE items
-
-      let currentThemes: Theme[] = [];
-
-      if (data) {
-        currentThemes = data.map(t => ({
-          id: t.id,
-          name: t.nome,
-          specialty: t.especialidade,
-          area: t.grande_area,
-          accuracy: t.taxa_acerto,
-          lastReview: t.ultima_revisao || 'N/A',
-          nextReview: t.proxima_revisao,
-          srsLevel: t.srs_level,
-          difficulty: t.dificuldade as 'Fácil' | 'Médio' | 'Difícil',
-          retentionRate: t.taxa_acerto,
-          questionsTotal: t.total_questoes,
-          questionsCorrect: t.acertos
-        }));
-        setTodayThemes(currentThemes);
-      }
-
-      // 3. Calculate Daily Load
-      let totalWeight = 0;
-      currentThemes.forEach(t => {
-        if (t.difficulty === 'Fácil') totalWeight += 1;
-        else if (t.difficulty === 'Médio') totalWeight += 2;
-        else if (t.difficulty === 'Difícil') totalWeight += 3;
-        else totalWeight += 3;
-      });
-
-      const dailyCapacity = weeklyDays * 3;
-      const percentage = Math.round((totalWeight / dailyCapacity) * 100);
-
-      let label = 'Baixa';
-      if (totalWeight === 0) label = 'Nenhuma';
-      else if (totalWeight >= 7) label = 'Alta';
-      else if (totalWeight >= 4) label = 'Média';
-
-      setLoadStatus({ label, percentage: Math.min(percentage, 100) });
     };
 
+    setStrategyState(loadExamStrategy());
+    setSkippedIds(getSkippedLessonIdsToday());
+    setMockExams(loadMockExams());
     fetchData();
     updateGreeting();
   }, [profile, session, dataVersion]);
 
-  useEffect(() => {
-    if (!examDateStr) return;
+  const resolvedCalendar = useMemo(
+    () => resolveExamCalendar(strategyState.selectedExams),
+    [strategyState.selectedExams]
+  );
+  const primaryExam = resolvedCalendar.primaryExam;
+  const effectiveExamDate = resolvedCalendar.primaryExamDate;
 
-    const timer = setInterval(() => {
-      const now = new Date();
-      const target = examDateStr.includes('-')
-        ? new Date(examDateStr + 'T00:00:00')
-        : new Date(examDateStr.split('/').reverse().join('-') + 'T00:00:00');
+  const mission = useMemo(
+    () =>
+      buildDailyStudyMission({
+        themes: allStudentThemes,
+        strategyState,
+        weeklyDays,
+        skippedLessonIds: skippedIds,
+      }),
+    [allStudentThemes, strategyState, weeklyDays, skippedIds]
+  );
 
-      const diff = target.getTime() - now.getTime();
+  const primary = mission.primaryAction;
+  const targetAccuracy = mission.progress.targetAccuracy;
+  const summary = mission.strategySummary;
+  const mockStats = useMemo(
+    () =>
+      computeMockExamStats({
+        exams: mockExams,
+        selectedExams: strategyState.selectedExams,
+        targetAccuracy,
+      }),
+    [mockExams, strategyState.selectedExams, targetAccuracy]
+  );
+  const nextMockSuggestion = mockStats.nextSuggestions[0] ?? null;
+  const schedulePercent =
+    summary.totalLessonsCount > 0
+      ? Math.round((summary.completedLessonsCount / summary.totalLessonsCount) * 100)
+      : 0;
+  const newLessonsToday = mission.recommendedNewLessons.slice(0, 3);
+  const reviewsToday = mission.dueReviews;
+  const totalTodayItems =
+    mission.progress.completedTodayCount + newLessonsToday.length + reviewsToday.length;
 
-      if (diff <= 0 || isNaN(diff)) {
-        setTimeLeft({ days: 0, hours: 0, minutes: 0, seconds: 0 });
-        if (!isNaN(diff)) clearInterval(timer);
-        return;
-      }
+  const handlePrimaryAction = () => {
+    if (!primary) {
+      navigate('/plano?tab=rota');
+      return;
+    }
+    if (primary.kind === 'new_lesson') {
+      setGuidedLesson(primary.lesson);
+    } else {
+      onNavigate(View.THEME_DETAILS, primary.review.themeId);
+    }
+  };
 
-      const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-      const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
-      const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
-      const seconds = Math.floor((diff % (1000 * 60)) / 1000);
+  const handleSkipSuggestion = (lessonId: string) => {
+    const nextSkipped = skipLessonForToday(lessonId);
+    setSkippedIds(nextSkipped);
+    showToast('Sugestão trocada por outra aula prioritária.', 'info');
+  };
 
-      setTimeLeft({ days, hours, minutes, seconds });
-    }, 1000);
-
-    return () => clearInterval(timer);
-  }, [examDateStr]);
-
-
+  const handleOpenWeekMockModal = () => {
+    setMockPreset(
+      nextMockSuggestion
+        ? {
+            kind: nextMockSuggestion.kind,
+            institution: nextMockSuggestion.institution,
+            examId: nextMockSuggestion.examId,
+            year: nextMockSuggestion.year,
+            title: nextMockSuggestion.title,
+            totalQuestions: nextMockSuggestion.suggestedQuestions,
+          }
+        : null
+    );
+    setMockModalOpen(true);
+  };
 
   const header = (
-    <header className="bg-background-light/95 dark:bg-background-dark/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 w-full relative h-16 lg:h-20">
-      <div className="flex items-center justify-between px-6 w-full mx-auto relative h-full">
-        <div className="flex items-center gap-3 relative z-10 w-1/3">
-          <div className="flex flex-col">
-            <h2 className="text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider leading-none">{greeting}</h2>
-            <h1 className="text-sm lg:text-base font-bold text-slate-900 dark:text-white leading-tight truncate">{userName}</h1>
-          </div>
-        </div>
-
-        <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 flex items-center justify-center z-20">
-          <img src="/logo.svg" className="h-[70%] w-auto object-contain" alt="Logo" />
-        </div>
-
-        <div className="flex items-center gap-2 relative z-10 w-1/3 justify-end">
+    <Header
+      title={`${greeting} ${userName}`}
+      subtitle={`Rota ${targetAccuracy}% • ${strategyState.selectedExams.join(' / ')}`}
+      onHistory={onHistory}
+      onCalendar={() => navigate('/plano?tab=rota')}
+      actions={
+        <div className="hidden sm:flex items-center gap-2">
           <button
-            onClick={onHistory}
-            className="p-2 rounded-full hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors text-slate-600 dark:text-slate-300 relative group"
-            title="Histórico"
+            type="button"
+            onClick={() => onNavigate(View.FOCUS)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border-light dark:border-border-dark bg-surface-subtle/60 dark:bg-surface-highlight/60 hover:border-primary/40 text-xs font-bold text-ink dark:text-[#F5F5F7] transition-colors"
           >
-            <span className="material-symbols-outlined text-2xl">history</span>
+            <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+              timer
+            </span>
+            <span>Modo Foco</span>
           </button>
-          <button onClick={() => onNavigate(View.PLAN)} className="p-2 rounded-full hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors text-slate-600 dark:text-slate-300">
-            <span className="material-symbols-outlined text-2xl">calendar_month</span>
+          <button
+            type="button"
+            onClick={handleOpenWeekMockModal}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-primary hover:bg-primary-dark text-white text-xs font-bold shadow-glow-primary transition-colors"
+          >
+            <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+              add
+            </span>
+            <span>Simulado</span>
           </button>
         </div>
-      </div>
-    </header>
+      }
+    />
   );
 
   return (
     <PageLayout
       header={header}
+      activeView={View.DASHBOARD}
+      onNavigate={onNavigate}
       bottomNav={<Navbar currentView={View.DASHBOARD} onNavigate={onNavigate} />}
     >
-      <div className="flex flex-col gap-6 p-4 max-w-md lg:max-w-6xl xl:max-w-7xl mx-auto w-full">
-        {/* Desktop: 2-column grid. Mobile: stacked */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Left Column: Countdown + Load */}
-          <div className="flex flex-col gap-6">
-            <section aria-label="Countdown Timer">
-              <div className="flex items-center justify-between mb-3">
-                <h3 className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Prova de Residência</h3>
-                <span className="text-xs font-medium text-primary bg-primary/10 px-2 py-0.5 rounded-full">
-                  {examDateStr ? new Date(examDateStr + 'T00:00:00').toLocaleDateString('pt-BR', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Definir Data'}
+      <div className="flex flex-col gap-6 p-4 sm:p-6 lg:p-8 max-w-[1440px] mx-auto w-full pb-10">
+        {/* LINHA 1: Faixa de 4 KPIs Desktop */}
+        <section
+          aria-label="Resumo rápido das provas e do dia"
+          className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4"
+        >
+          {/* KPI 1: Próxima Prova */}
+          <button
+            type="button"
+            onClick={() => onNavigate(View.SETTINGS)}
+            className="text-left rounded-2xl p-4 sm:p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark hover:border-primary/40 shadow-sm dark:shadow-card-dark transition-colors space-y-2"
+            title="Alterar provas-alvo em Ajustes"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-ink-secondary dark:text-text-muted-dark uppercase tracking-wider">
+                Próxima Prova
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                  primaryExam.status === 'projected'
+                    ? 'bg-[#FFFBEB] dark:bg-[#2D2008] text-[#B45309] dark:text-[#FBBF24]'
+                    : 'bg-[#ECFDF5] dark:bg-[#0B2922] text-[#047857] dark:text-[#34D399]'
+                }`}
+              >
+                {primaryExam.status === 'projected' ? 'Previsão' : 'Oficial'}
+              </span>
+            </div>
+            <p className="font-display text-2xl font-extrabold text-ink dark:text-[#F5F5F7] tabular-nums leading-none">
+              Faltam {primaryExam.daysRemaining}d
+            </p>
+            <p className="text-xs font-semibold text-primary-dark dark:text-primary-light tabular-nums">
+              {primaryExam.examId} •{' '}
+              {new Date(`${effectiveExamDate}T00:00:00`).toLocaleDateString('pt-BR')}
+            </p>
+            {resolvedCalendar.exams.filter((e) => e.examId !== primaryExam.examId).length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {resolvedCalendar.exams
+                  .filter((e) => e.examId !== primaryExam.examId)
+                  .map((entry) => (
+                    <span
+                      key={entry.examId}
+                      className="inline-flex items-center px-2 py-0.5 rounded-md bg-surface-subtle dark:bg-surface-highlight border border-border-light/70 dark:border-border-dark text-[10px] font-semibold text-ink-secondary dark:text-text-secondary tabular-nums"
+                    >
+                      {entry.examId}{' '}
+                      {new Date(`${entry.effectiveDate}T00:00:00`).toLocaleDateString('pt-BR', {
+                        day: '2-digit',
+                        month: '2-digit',
+                        year: '2-digit',
+                      })}
+                    </span>
+                  ))}
+              </div>
+            )}
+          </button>
+
+          {/* KPI 2: Cronograma MedCof */}
+          <button
+            type="button"
+            onClick={() => navigate('/plano?tab=cronograma')}
+            className="text-left rounded-2xl p-4 sm:p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark hover:border-primary/40 shadow-sm dark:shadow-card-dark transition-colors space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-ink-secondary dark:text-text-muted-dark uppercase tracking-wider">
+                Cronograma MedCof
+              </span>
+              <span className="text-xs font-bold text-ink-secondary dark:text-text-secondary tabular-nums">
+                Bloco {summary.currentBlock}/{MEDCOF_TOTAL_BLOCKS}
+              </span>
+            </div>
+            <p className="font-display text-2xl font-extrabold text-ink dark:text-[#F5F5F7] tabular-nums leading-none">
+              {schedulePercent}%
+            </p>
+            <div className="h-2 w-full rounded-full bg-surface-subtle dark:bg-surface-highlight overflow-hidden">
+              <div
+                className="h-full rounded-full bg-primary transition-all duration-500"
+                style={{ width: `${schedulePercent}%` }}
+              />
+            </div>
+            <p className="text-xs text-ink-secondary dark:text-text-muted-dark tabular-nums">
+              {summary.completedLessonsCount}/{summary.totalLessonsCount} aulas concluídas
+            </p>
+          </button>
+
+          {/* KPI 3: Prontidão Meta 90% */}
+          <div className="rounded-2xl p-4 sm:p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark flex flex-col justify-between gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-ink-secondary dark:text-text-muted-dark uppercase tracking-wider">
+                Prontidão Meta {targetAccuracy}%
+              </span>
+              <span className="material-symbols-outlined text-[18px] text-primary-dark dark:text-primary-light" aria-hidden="true">
+                target
+              </span>
+            </div>
+            <p className="font-display text-2xl font-extrabold text-primary-dark dark:text-primary-light tabular-nums leading-none">
+              {mission.progress.readinessPercent}%
+            </p>
+            <div className="relative h-2 w-full rounded-full bg-surface-subtle dark:bg-surface-highlight overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${
+                  mission.progress.readinessPercent >= targetAccuracy
+                    ? 'bg-[#059669] dark:bg-[#34D399]'
+                    : 'bg-primary'
+                }`}
+                style={{ width: `${mission.progress.readinessPercent}%` }}
+              />
+              <span
+                aria-hidden="true"
+                style={{ left: `${targetAccuracy}%` }}
+                className="absolute top-0 bottom-0 w-0.5 bg-ink/50 dark:bg-white/75"
+              />
+            </div>
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-ink-secondary dark:text-text-muted-dark truncate">
+                {mission.progress.readinessLabel}
+              </span>
+              <button
+                type="button"
+                onClick={() => onNavigate(View.ANALYTICS)}
+                className="font-bold text-primary-dark dark:text-primary-light hover:underline inline-flex items-center gap-0.5 shrink-0 ml-2"
+              >
+                Ver Desempenho
+                <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                  arrow_forward
                 </span>
-              </div>
-              <div className="grid grid-cols-4 gap-3 text-center">
-                {[
-                  { v: timeLeft.days, l: 'Dias' },
-                  { v: timeLeft.hours, l: 'Horas' },
-                  { v: timeLeft.minutes, l: 'Mins' },
-                  { v: timeLeft.seconds, l: 'Segs' }
-                ].map((t, i) => (
-                  <div key={i} className="flex flex-col gap-1">
-                    <div className="flex aspect-square items-center justify-center rounded-xl bg-white dark:bg-surface-dark shadow-sm border border-slate-200 dark:border-slate-700">
-                      <span className="text-xl font-bold">{String(t.v).padStart(2, '0')}</span>
-                    </div>
-                    <span className="text-[10px] font-medium text-slate-500 uppercase">{t.l}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* KPI 4: Ritmo de Hoje */}
+          <div className="rounded-2xl p-4 sm:p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark flex flex-col justify-between gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-ink-secondary dark:text-text-muted-dark uppercase tracking-wider">
+                Ritmo de Hoje
+              </span>
+              <span
+                className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
+                  loadStatus.label === 'Alta'
+                    ? 'bg-[#FEF2F2] text-[#B91C1C] dark:bg-[#2D1216] dark:text-[#F87171]'
+                    : loadStatus.label === 'Média'
+                      ? 'bg-[#FFFBEB] text-[#B45309] dark:bg-[#2D2008] dark:text-[#FBBF24]'
+                      : 'bg-[#ECFDF5] text-[#047857] dark:bg-[#0B2922] dark:text-[#34D399]'
+                }`}
+              >
+                Carga {loadStatus.label}
+              </span>
+            </div>
+            <p className="font-display text-2xl font-extrabold text-ink dark:text-[#F5F5F7] tabular-nums leading-none">
+              {mission.progress.completedTodayCount}/{totalTodayItems}{' '}
+              <span className="text-xs font-semibold text-ink-secondary dark:text-text-muted-dark">
+                concluídos
+              </span>
+            </p>
+            <div className="h-2 w-full rounded-full bg-surface-subtle dark:bg-surface-highlight overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${
+                  loadStatus.label === 'Alta'
+                    ? 'bg-primary'
+                    : loadStatus.label === 'Média'
+                      ? 'bg-[#D97706] dark:bg-[#FBBF24]'
+                      : 'bg-[#059669] dark:bg-[#34D399]'
+                }`}
+                style={{ width: `${loadStatus.percentage}%` }}
+              />
+            </div>
+            <div className="flex items-center gap-2 text-xs font-bold tabular-nums text-ink dark:text-[#F5F5F7]">
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-subtle dark:bg-surface-highlight border border-border-light dark:border-border-dark">
+                <span className="size-1.5 rounded-full bg-primary" aria-hidden="true" />
+                {newLessonsToday.length} {newLessonsToday.length === 1 ? 'novo' : 'novos'}
+              </span>
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-subtle dark:bg-surface-highlight border border-border-light dark:border-border-dark">
+                <span className="size-1.5 rounded-full bg-[#D97706] dark:bg-[#FBBF24]" aria-hidden="true" />
+                {reviewsToday.length} {reviewsToday.length === 1 ? 'revisão' : 'revisões'}
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* LINHA 2: Hero ("Comece por Aqui Agora") + Simulado da Semana lado a lado */}
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
+          <section
+            aria-label="Próximo passo recomendado"
+            className="xl:col-span-8 bg-gradient-to-br from-[#1C1D21] via-[#2A0A0E] to-[#300809] rounded-2xl p-6 sm:p-7 shadow-card-dark border border-primary/30 relative overflow-hidden text-[#F5F5F7] flex flex-col justify-between"
+          >
+            <div
+              className="absolute -top-20 -right-20 size-56 rounded-full bg-primary/20 blur-3xl pointer-events-none"
+              aria-hidden="true"
+            />
+            <div className="relative z-10 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6 h-full">
+              <div className="space-y-3 max-w-2xl">
+                <p className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.08em] text-[#FF5C6C]">
+                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                    auto_awesome
+                  </span>
+                  Comece por Aqui Agora
+                </p>
+
+                {loadingThemes ? (
+                  <div className="space-y-2 animate-pulse">
+                    <div className="h-5 w-44 bg-white/10 rounded" />
+                    <div className="h-8 w-72 sm:w-96 bg-white/15 rounded" />
+                    <div className="h-4 w-64 bg-white/10 rounded" />
                   </div>
-                ))}
+                ) : primary?.kind === 'review' ? (
+                  <>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {primary.review.prevalenceLevel && (
+                        <PrevalenceBadge
+                          level={primary.review.prevalenceLevel}
+                          label={primary.review.prevalenceLabel}
+                          onDark
+                        />
+                      )}
+                      <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-white/15 text-white border border-white/20 tabular-nums">
+                        {primary.review.isOverdue
+                          ? `Atrasada ${primary.review.daysOverdue}d`
+                          : 'Revisão para hoje'}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-white/10 text-[#F5F5F7]">
+                        {primary.review.specialty || primary.review.area}
+                      </span>
+                    </div>
+                    <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-white leading-tight">
+                      {primary.review.title}
+                    </h2>
+                    <p className="text-sm text-[#B4B6C0] leading-relaxed tabular-nums">
+                      {primary.reason}
+                      {primary.review.accuracy !== null
+                        ? ` • Seu acerto atual: ${primary.review.accuracy}% (meta ${targetAccuracy}%)`
+                        : ''}
+                    </p>
+                  </>
+                ) : primary?.kind === 'new_lesson' ? (
+                  <>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <PrevalenceBadge
+                        level={primary.lesson.prevalenceLevel}
+                        label={primary.lesson.prevalenceLabel}
+                        onDark
+                      />
+                      <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-white/15 text-white border border-white/20 tabular-nums">
+                        Bloco {primary.lesson.block}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-white/10 text-[#F5F5F7]">
+                        {primary.lesson.area}
+                      </span>
+                    </div>
+                    <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-white leading-tight">
+                      {primary.lesson.title}
+                    </h2>
+                    <p className="text-sm text-[#B4B6C0] leading-relaxed">
+                      {primary.lesson.primaryReason} • Meta:{' '}
+                      <strong className="text-white tabular-nums">
+                        {primary.lesson.suggestedQuestions} questões
+                      </strong>{' '}
+                      (objetivo {targetAccuracy}%)
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <h2 className="font-display text-2xl font-extrabold text-white">
+                      Missão concluída por hoje!
+                    </h2>
+                    <p className="text-sm text-[#B4B6C0]">
+                      Você está em dia. Explore o cronograma completo para adiantar temas prioritários.
+                    </p>
+                  </>
+                )}
               </div>
-            </section>
 
-
-            <section className="bg-gradient-to-br from-surface-dark to-[#0f172a] rounded-xl p-5 shadow-lg border border-slate-800 relative overflow-hidden">
-              <div className="flex flex-col gap-4 relative z-10">
-                <div>
-                  <h3 className="text-lg font-bold text-white mb-1">Revisões de Hoje</h3>
-                  <p className="text-slate-400 text-sm">
-                    {todayThemes.length === 0 ? (
-                      "Você não tem temas para revisar hoje."
-                    ) : todayThemes.length === 1 ? (
-                      <>Você tem <span className="text-white font-bold">1 tema</span> para revisar.</>
-                    ) : (
-                      <>Você tem <span className="text-white font-bold">{todayThemes.length} temas</span> para revisar.</>
-                    )}
-                  </p>
-                </div>
+              <div className="flex flex-col sm:flex-row lg:flex-col gap-2.5 shrink-0 lg:min-w-[220px]">
                 <button
-                  onClick={() => {
-                    if (todayThemes.length > 0) onNavigate(View.REVIEWS);
-                  }}
-                  disabled={todayThemes.length === 0}
-                  className={`px-5 py-3 rounded-lg font-bold text-sm shadow-lg flex items-center justify-center gap-2 transition-all ${todayThemes.length === 0
-                    ? 'bg-slate-700 text-slate-400 cursor-not-allowed opacity-50'
-                    : 'bg-primary hover:bg-blue-600 text-white'
-                    }`}
+                  type="button"
+                  onClick={handlePrimaryAction}
+                  className="px-5 py-3.5 rounded-xl font-display font-bold text-sm flex items-center justify-center gap-2 bg-primary hover:bg-primary-dark text-white shadow-glow-primary transition-all"
                 >
-                  <span className="material-symbols-outlined text-[20px]">play_circle</span>
-                  {todayThemes.length === 0 ? 'Sem revisões' : 'Iniciar Sessão'}
+                  <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                    play_circle
+                  </span>
+                  {primary?.kind === 'review' ? 'Revisar Agora' : 'Estudar e Registrar Agora'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate(View.FOCUS)}
+                  className="px-5 py-3 rounded-xl font-display font-bold text-xs bg-white/10 hover:bg-white/15 text-white border border-white/15 flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    timer
+                  </span>
+                  Modo Foco
                 </button>
               </div>
-            </section>
-          </div>
+            </div>
+          </section>
 
-          {/* Right Column: Reviews + Themes */}
-          <div className="flex flex-col gap-6">
-            <section className="bg-white dark:bg-surface-dark rounded-xl p-4 shadow-sm border border-slate-200 dark:border-slate-700">
-              <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2">
-                  <span className="material-symbols-outlined text-primary text-[20px]">bolt</span>
-                  <h3 className="text-sm font-bold">Carga Diária</h3>
-                </div>
-                <span className={`text-xs font-bold px-2 py-0.5 rounded ${loadStatus.label === 'Alta' ? 'bg-red-100 text-red-600' : loadStatus.label === 'Média' ? 'bg-orange-100 text-orange-600' : 'bg-green-100 text-green-600'}`}>
-                  {loadStatus.label}
+          <section
+            aria-label="Simulado da semana"
+            className="xl:col-span-4 rounded-2xl p-6 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark flex flex-col justify-between gap-5"
+          >
+            <div className="space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <span
+                  className={`size-11 rounded-xl flex items-center justify-center shrink-0 ${
+                    mockStats.weeklyStatus.isDoneThisWeek
+                      ? 'bg-[#ECFDF5] dark:bg-[#0B2922] text-[#047857] dark:text-[#34D399]'
+                      : 'bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light'
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[24px]" aria-hidden="true">
+                    {mockStats.weeklyStatus.isDoneThisWeek ? 'check_circle' : 'assignment'}
+                  </span>
+                </span>
+                <span
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                    mockStats.weeklyStatus.isDoneThisWeek
+                      ? 'bg-[#ECFDF5] dark:bg-[#0B2922] text-[#047857] dark:text-[#34D399]'
+                      : 'bg-[#FFFBEB] dark:bg-[#2D2008] text-[#B45309] dark:text-[#FBBF24]'
+                  }`}
+                >
+                  {mockStats.weeklyStatus.isDoneThisWeek ? 'Feito ✓' : 'Pendente'}
                 </span>
               </div>
-              <div className="h-3 w-full bg-slate-100 dark:bg-slate-700 rounded-full overflow-hidden">
-                <div className={`h-full rounded-full transition-all duration-500 ${loadStatus.label === 'Alta' ? 'bg-red-500' : loadStatus.label === 'Média' ? 'bg-orange-500' : 'bg-green-500'}`} style={{ width: `${loadStatus.percentage}%` }}></div>
-              </div>
-              <p className="text-xs text-slate-500 mt-2 text-right">{loadStatus.percentage}% da capacidade diária</p>
-            </section>
 
-            <section>
-              <h3 className="text-base font-bold mb-3">Temas de Hoje</h3>
-              {todayThemes.length === 0 ? (
-                <div className="text-center py-8 text-slate-500 text-sm">
-                  Nenhuma revisão agendada para hoje.
+              <div className="space-y-1.5">
+                <h3 className="font-display text-lg font-extrabold text-ink dark:text-[#F5F5F7]">
+                  Simulado da Semana
+                </h3>
+                <p className="text-sm text-ink-secondary dark:text-text-muted-dark leading-relaxed tabular-nums">
+                  {mockStats.latestExam
+                    ? `Última nota: ${mockStats.latestExam.accuracy}% (${mockStats.latestExam.title})`
+                    : nextMockSuggestion
+                      ? `Sugestão: ${nextMockSuggestion.title} (${nextMockSuggestion.suggestedQuestions} questões)`
+                      : 'Faça um simulado semanal ou prova antiga para medir sua evolução rumo aos ' +
+                        `${targetAccuracy}%.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={handleOpenWeekMockModal}
+                className="w-full px-4 py-3 rounded-xl bg-primary hover:bg-primary-dark text-white font-display font-bold text-xs shadow-glow-primary transition-colors inline-flex items-center justify-center gap-1.5"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  add_circle
+                </span>
+                Registrar Simulado
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/desempenho?tab=simulados')}
+                className="w-full px-4 py-2.5 rounded-xl bg-surface-subtle dark:bg-surface-highlight border border-border-light dark:border-border-dark text-xs font-bold text-ink dark:text-[#F5F5F7] hover:border-primary/50 transition-colors inline-flex items-center justify-center gap-1"
+              >
+                Ver Simulados
+                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                  arrow_forward
+                </span>
+              </button>
+            </div>
+          </section>
+        </div>
+
+        {/* LINHA 3: Workspace de Ação — Novos Temas | Temas para Revisar */}
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
+          {/* ESQUERDA: Novos Temas para Ver Hoje */}
+          <section
+            aria-label="Novos temas para ver hoje"
+            className="rounded-2xl p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="size-9 rounded-xl bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light flex items-center justify-center shrink-0">
+                  <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                    auto_stories
+                  </span>
+                </span>
+                <div>
+                  <h3 className="font-display text-base font-extrabold text-ink dark:text-[#F5F5F7]">
+                    Novos Temas para Ver Hoje
+                  </h3>
+                  <p className="text-xs text-ink-secondary dark:text-text-muted-dark">
+                    Prioridades do cronograma para estudar hoje
+                  </p>
                 </div>
-              ) : (
-                <div className="flex flex-col gap-3">
-                  {todayThemes.map(theme => (
-                    <div
-                      key={theme.id}
-                      onClick={() => onNavigate(View.THEME_DETAILS, theme.id)}
-                      className="bg-white dark:bg-surface-dark rounded-xl p-3 shadow-sm border border-slate-200 dark:border-slate-700 flex items-center gap-4 cursor-pointer hover:border-primary/50 transition-colors"
+              </div>
+              <span className="px-2.5 py-0.5 rounded-full bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light text-xs font-extrabold tabular-nums">
+                {newLessonsToday.length}
+              </span>
+            </div>
+
+            {loadingThemes ? (
+              <div className="space-y-3">
+                {[1, 2, 3].map((n) => (
+                  <div
+                    key={n}
+                    className="h-24 rounded-xl bg-surface-subtle dark:bg-surface-dark border border-border-light dark:border-border-dark animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : newLessonsToday.length === 0 ? (
+              <div className="rounded-xl p-6 text-center bg-surface-subtle/60 dark:bg-surface-dark border border-dashed border-border-light dark:border-border-dark space-y-1">
+                <span
+                  className="material-symbols-outlined text-3xl text-[#047857] dark:text-[#34D399]"
+                  aria-hidden="true"
+                >
+                  verified
+                </span>
+                <p className="text-sm font-bold text-ink dark:text-[#F5F5F7]">
+                  Nenhuma aula nova pendente hoje!
+                </p>
+                <p className="text-xs text-ink-secondary dark:text-text-muted-dark">
+                  Aproveite para revisar os temas ao lado ou explorar o cronograma.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {newLessonsToday.map((lesson) => {
+                  const highlightTags = lesson.examPrevalenceTags.filter(
+                    (t) => t.level === 'alta' || t.level === 'media'
+                  );
+                  const visibleTags = highlightTags.length > 0 ? highlightTags : lesson.examPrevalenceTags.slice(0, 2);
+
+                  return (
+                    <article
+                      key={lesson.id}
+                      className="rounded-xl p-4 bg-surface-subtle/50 dark:bg-surface-dark border border-border-light dark:border-border-dark space-y-3"
                     >
-                      <div className={`size-10 rounded-lg flex items-center justify-center shrink-0 ${theme.difficulty === 'Falha' ? 'bg-red-500/10 text-red-500' : 'bg-primary/10 text-primary'
-                        }`}>
-                        <span className="material-symbols-outlined text-[20px]">
-                          {theme.specialty === 'Cardiologia' ? 'cardiology' : 'medical_services'}
+                      {/* Máx. 3 badges essenciais */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <PrevalenceBadge
+                          level={lesson.prevalenceLevel}
+                          label={lesson.prevalenceLabel}
+                        />
+                        <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark text-ink-secondary dark:text-text-secondary tabular-nums">
+                          Bloco {lesson.block}
                         </span>
+                        {visibleTags.slice(0, 2).map((tag) => (
+                          <span
+                            key={tag.examId}
+                            className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border ${EXAM_CHIP_STYLES[tag.level]}`}
+                          >
+                            {tag.examId}
+                          </span>
+                        ))}
                       </div>
-                      <div className="flex-1 min-w-0">
-                        <h4 className="text-sm font-bold truncate">{theme.name}</h4>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          {theme.specialty} • {theme.difficulty}
+
+                      <div>
+                        <h4 className="font-display text-sm sm:text-base font-bold text-ink dark:text-[#F5F5F7] leading-snug">
+                          {lesson.title}
+                        </h4>
+                        <p className="text-xs text-ink-secondary dark:text-text-muted-dark mt-0.5">
+                          {lesson.area}
                         </p>
                       </div>
-                      <span className="material-symbols-outlined text-slate-400">chevron_right</span>
-                    </div>
-                  ))}
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setGuidedLesson(lesson)}
+                          className="flex-1 py-2 px-3 rounded-xl bg-primary hover:bg-primary-dark text-white font-display font-bold text-xs shadow-glow-primary flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                            play_circle
+                          </span>
+                          Registrar Estudo
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSkipSuggestion(lesson.id)}
+                          aria-label={`Trocar tema sugerido: ${lesson.title}`}
+                          className="px-3 py-2 rounded-xl text-xs font-bold text-ink-secondary dark:text-text-secondary bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark hover:text-ink dark:hover:text-white transition-colors"
+                        >
+                          Trocar
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="pt-1 flex justify-end">
+              <button
+                type="button"
+                onClick={() => navigate('/plano?tab=rota')}
+                className="inline-flex items-center gap-1 text-xs font-bold text-primary-dark dark:text-primary-light hover:underline"
+              >
+                <span>Ver todas as prioridades</span>
+                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                  arrow_forward
+                </span>
+              </button>
+            </div>
+          </section>
+
+          {/* DIREITA: Temas para Revisar Hoje */}
+          <section
+            aria-label="Temas para revisar hoje"
+            className="rounded-2xl p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="size-9 rounded-xl bg-[#FFFBEB] dark:bg-[#2D2008] text-[#B45309] dark:text-[#FBBF24] flex items-center justify-center shrink-0">
+                  <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                    replay
+                  </span>
+                </span>
+                <div>
+                  <h3 className="font-display text-base font-extrabold text-ink dark:text-[#F5F5F7]">
+                    Temas para Revisar Hoje
+                  </h3>
+                  <p className="text-xs text-ink-secondary dark:text-text-muted-dark">
+                    Revisões agendadas e atrasadas para fixar o conteúdo
+                  </p>
                 </div>
-              )}
-            </section>
-          </div>
+              </div>
+              <span className="px-2.5 py-0.5 rounded-full bg-[#FFFBEB] dark:bg-[#2D2008] text-[#B45309] dark:text-[#FBBF24] text-xs font-extrabold tabular-nums">
+                {reviewsToday.length}
+              </span>
+            </div>
+
+            {loadingThemes ? (
+              <div className="space-y-3">
+                {[1, 2].map((n) => (
+                  <div
+                    key={n}
+                    className="h-24 rounded-xl bg-surface-subtle dark:bg-surface-dark border border-border-light dark:border-border-dark animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : reviewsToday.length === 0 ? (
+              <div className="rounded-xl p-8 text-center bg-[#ECFDF5]/60 dark:bg-[#0B2922]/50 border border-dashed border-[#059669]/35 space-y-2">
+                <span
+                  className="material-symbols-outlined text-4xl text-[#047857] dark:text-[#34D399]"
+                  aria-hidden="true"
+                >
+                  task_alt
+                </span>
+                <p className="font-display text-sm sm:text-base font-bold text-ink dark:text-[#F5F5F7]">
+                  Nenhuma revisão pendente hoje!
+                </p>
+                <p className="text-xs text-ink-secondary dark:text-text-secondary">
+                  Foque nos novos temas ao lado para seguir avançando rumo a {targetAccuracy}%.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {reviewsToday.slice(0, 4).map((rev) => (
+                  <article
+                    key={rev.themeId}
+                    className="rounded-xl p-4 bg-surface-subtle/50 dark:bg-surface-dark border border-border-light dark:border-border-dark space-y-3"
+                  >
+                    {/* Máx. 3 badges essenciais */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {rev.prevalenceLevel && (
+                        <PrevalenceBadge
+                          level={rev.prevalenceLevel}
+                          label={rev.prevalenceLabel}
+                        />
+                      )}
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${
+                          rev.isOverdue
+                            ? 'bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light border border-primary/25'
+                            : 'bg-surface-light dark:bg-card-dark text-ink-secondary dark:text-text-secondary border border-border-light dark:border-border-dark'
+                        }`}
+                      >
+                        {rev.isOverdue ? `Atrasada ${rev.daysOverdue}d` : 'Para hoje'}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark text-ink-secondary dark:text-text-secondary">
+                        {rev.specialty || rev.area}
+                      </span>
+                    </div>
+
+                    <div>
+                      <h4 className="font-display text-sm sm:text-base font-bold text-ink dark:text-[#F5F5F7] leading-snug">
+                        {rev.title}
+                      </h4>
+                      {rev.accuracy !== null && (
+                        <p className="text-xs text-ink-secondary dark:text-text-muted-dark tabular-nums mt-0.5">
+                          <strong
+                            className={
+                              rev.gapToTarget !== null && rev.gapToTarget <= 0
+                                ? 'text-[#047857] dark:text-[#34D399]'
+                                : 'text-[#B45309] dark:text-[#FBBF24]'
+                            }
+                          >
+                            {rev.accuracy}% de acerto
+                          </strong>
+                          {rev.gapToTarget !== null && rev.gapToTarget > 0
+                            ? ` • faltam +${rev.gapToTarget} pts para ${targetAccuracy}%`
+                            : ` • na meta ${targetAccuracy}%`}
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(View.THEME_DETAILS, rev.themeId)}
+                      className="w-full py-2 px-3 rounded-xl bg-surface-light dark:bg-card-dark hover:bg-primary hover:text-white hover:border-primary border border-border-light dark:border-border-dark-strong font-display font-bold text-xs text-ink dark:text-[#F5F5F7] flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                        menu_book
+                      </span>
+                      Revisar Agora
+                    </button>
+                  </article>
+                ))}
+              </div>
+            )}
+
+            <div className="pt-1 flex justify-end">
+              <button
+                type="button"
+                onClick={() => onNavigate(View.REVIEWS)}
+                className="inline-flex items-center gap-1 text-xs font-bold text-primary-dark dark:text-primary-light hover:underline"
+              >
+                <span>Ver fila completa de estudo</span>
+                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                  arrow_forward
+                </span>
+              </button>
+            </div>
+          </section>
         </div>
+
       </div>
+
+      <GuidedStudyModal
+        isOpen={Boolean(guidedLesson)}
+        onClose={() => setGuidedLesson(null)}
+        lesson={guidedLesson}
+        targetAccuracy={targetAccuracy}
+        examDate={profile?.data_prova || null}
+        onLimitReached={() => setShowUpgradeModal(true)}
+        onCompleted={async (res) => {
+          if (res.strategyState) setStrategyState(res.strategyState);
+          await refreshUserData();
+        }}
+      />
+
+      <MockExamModal
+        isOpen={mockModalOpen}
+        onClose={() => setMockModalOpen(false)}
+        preset={mockPreset}
+        targetAccuracy={targetAccuracy}
+        onSaved={() => setMockExams(loadMockExams())}
+      />
+
+      <UpgradeModal
+        isOpen={showUpgradeModal}
+        onClose={() => setShowUpgradeModal(false)}
+        onNavigate={onNavigate}
+        title="Limite de Temas Atingido"
+        description="No plano gratuito você pode criar até 10 temas ativos. Faça upgrade para registrar temas ilimitados."
+      />
     </PageLayout>
   );
 };
-
 
 export default Dashboard;

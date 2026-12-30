@@ -1,11 +1,22 @@
-
-import React, { useEffect, useState } from 'react';
-import { supabase } from '../supabase';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { supabase, isLocalMode } from '../supabase';
 import { View } from '../types';
 import { Navbar, Header } from '../components/Layout';
 import { PageLayout } from '../components/PageLayout';
 import { useUser } from '../contexts/UserContext';
 import { SubscriptionStatusCard } from '../components/SubscriptionStatusCard';
+import { ModalBase } from '../components/ModalBase';
+import { useToast } from '../components/Toast';
+import { exportUserData, downloadJsonFile, deleteUserAccount, importFullBackup } from '../lib/lgpd';
+import { fetchDiskHealth, syncLocalStorageToDiskNow, type DiskHealthInfo } from '../lib/localDiskSync';
+import {
+  ALL_EXAMS,
+  loadExamStrategy,
+  resolveExamCalendar,
+  saveExamStrategy,
+  type ExamId,
+} from '../lib/examIntelligence';
 
 interface Props {
   onNavigate: (view: View, themeId?: string) => void;
@@ -14,35 +25,161 @@ interface Props {
   onHistory: () => void;
 }
 
+const MAX_SPECIALTIES = 20;
+const MAX_SPECIALTY_LENGTH = 50;
+
 const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHistory }) => {
-  const { profile, refreshProfile } = useUser(); // De-structure profile here
+  const { profile, refreshProfile, refreshUserData } = useUser();
+  const { showToast } = useToast();
 
   const [isEditingProfile, setIsEditingProfile] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [tempName, setTempName] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Exam Date State
-  const [isEditingDate, setIsEditingDate] = useState(false);
-  const [tempDate, setTempDate] = useState('');
+  const [strategyState, setStrategyState] = useState(() => loadExamStrategy());
+  const fullCalendar = useMemo(() => resolveExamCalendar(ALL_EXAMS), []);
+  const selectedCalendar = useMemo(
+    () => resolveExamCalendar(strategyState.selectedExams),
+    [strategyState.selectedExams]
+  );
+
+  const handleToggleTargetExam = async (examId: ExamId) => {
+    const current = strategyState.selectedExams;
+    if (current.includes(examId) && current.length === 1) {
+      showToast('Mantenha pelo menos 1 prova-alvo selecionada.', 'warning');
+      return;
+    }
+    const nextExams = current.includes(examId)
+      ? current.filter((e) => e !== examId)
+      : [...current, examId];
+    const nextState = saveExamStrategy({ ...strategyState, selectedExams: nextExams });
+    setStrategyState(nextState);
+
+    const nextCalendar = resolveExamCalendar(nextExams);
+    const { data: { user } } = await supabase.auth.getUser();
+    if (user) {
+      await supabase
+        .from('user_preferences')
+        .update({ data_prova: nextCalendar.primaryExamDate })
+        .eq('user_id', user.id);
+      await refreshProfile();
+    }
+    showToast(
+      `Provas-alvo atualizadas! Próxima data: ${new Date(`${nextCalendar.primaryExamDate}T00:00:00`).toLocaleDateString('pt-BR')} (${nextCalendar.primaryExam.examId}).`,
+      'success'
+    );
+  };
+
+  const [specialties, setSpecialties] = useState<string[]>([]);
+  const [newSpecialty, setNewSpecialty] = useState('');
+  const [addingSpec, setAddingSpec] = useState(false);
+  const [specialtyToRemove, setSpecialtyToRemove] = useState<string | null>(null);
+
+  const [isResetting, setIsResetting] = useState(false);
+
+  // LGPD states
+  const [exportingData, setExportingData] = useState(false);
+  const [deleteStep, setDeleteStep] = useState<0 | 1 | 2>(0);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+
+  // Banco local em disco & Restauração de backup
+  const [diskHealth, setDiskHealth] = useState<DiskHealthInfo | null>(null);
+  const [checkingDisk, setCheckingDisk] = useState(false);
+  const [syncingDisk, setSyncingDisk] = useState(false);
+  const [pendingBackupData, setPendingBackupData] = useState<Record<string, unknown> | null>(null);
+  const [pendingBackupName, setPendingBackupName] = useState('');
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadDiskHealth = async () => {
+    if (!isLocalMode) return;
+    setCheckingDisk(true);
+    try {
+      const info = await fetchDiskHealth();
+      setDiskHealth(info);
+    } finally {
+      setCheckingDisk(false);
+    }
+  };
 
   useEffect(() => {
-    // Priority: Profile (user_preferences) -> Auth Metadata
+    if (isLocalMode) {
+      void loadDiskHealth();
+    }
+  }, []);
+
+  const handleManualDiskSync = async () => {
+    setSyncingDisk(true);
+    try {
+      const ok = await syncLocalStorageToDiskNow();
+      await loadDiskHealth();
+      if (ok) {
+        showToast('Banco local salvo e backup diário atualizado com sucesso!', 'success');
+      } else {
+        showToast('Não foi possível salvar no disco agora. Verifique se o servidor local está rodando.', 'error');
+      }
+    } finally {
+      setSyncingDisk(false);
+    }
+  };
+
+  const handleBackupFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        showToast('Arquivo JSON inválido. Selecione um backup do MedStudium.', 'error');
+        return;
+      }
+      setPendingBackupData(parsed as Record<string, unknown>);
+      setPendingBackupName(file.name);
+    } catch {
+      showToast('Não foi possível ler o arquivo selecionado. Confirme se é um JSON válido.', 'error');
+    }
+  };
+
+  const handleConfirmRestoreBackup = async () => {
+    if (!pendingBackupData) return;
+    setRestoringBackup(true);
+    try {
+      const stats = await importFullBackup(pendingBackupData);
+      setStrategyState(loadExamStrategy());
+      await refreshUserData();
+      await loadDiskHealth();
+      setPendingBackupData(null);
+      setPendingBackupName('');
+      showToast(
+        `Backup restaurado! (${stats.themes} temas, ${stats.reviews} revisões, ${stats.completedLessons} aulas, ${stats.mockExams} simulados).`,
+        'success'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao restaurar backup.', 'error');
+    } finally {
+      setRestoringBackup(false);
+    }
+  };
+
+  useEffect(() => {
     if (profile?.nome) {
       setDisplayName(profile.nome);
     } else {
-      const fetchData = async () => {
-        const { data: { session } } = await supabase.auth.getSession();
+      supabase.auth.getSession().then(({ data: { session } }) => {
         if (session?.user?.user_metadata?.full_name) {
           setDisplayName(session.user.user_metadata.full_name);
         }
-      };
-      fetchData();
+      });
     }
+  }, [profile]);
 
-    // Initialize Exam Date
-    if (profile?.data_prova) {
-      setTempDate(profile.data_prova);
+  useEffect(() => {
+    if (profile?.especialidades) {
+      setSpecialties(profile.especialidades);
     }
   }, [profile]);
 
@@ -51,55 +188,44 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
     setIsEditingProfile(true);
   };
 
-  // Specialties Logic
-  const [specialties, setSpecialties] = useState<string[]>([]);
-  const [newSpecialty, setNewSpecialty] = useState('');
-  const [addingSpec, setAddingSpec] = useState(false);
-  const [specialtyToRemove, setSpecialtyToRemove] = useState<string | null>(null);
-  const [isResetting, setIsResetting] = useState(false);
-
-  useEffect(() => {
-    if (profile?.especialidades) {
-      setSpecialties(profile.especialidades);
-    }
-  }, [profile]);
-
   const handleAddSpecialty = async () => {
-    if (!newSpecialty.trim()) return;
     const cleanSpec = newSpecialty.trim();
+    if (!cleanSpec) return;
 
-    if (specialties.some(s => s.toLowerCase() === cleanSpec.toLowerCase())) {
-      alert('Esta especialidade já existe.');
+    if (cleanSpec.length > MAX_SPECIALTY_LENGTH) {
+      showToast(`Use no máximo ${MAX_SPECIALTY_LENGTH} caracteres para o nome da área.`, 'warning');
+      return;
+    }
+
+    if (specialties.length >= MAX_SPECIALTIES) {
+      showToast(`Limite máximo de ${MAX_SPECIALTIES} grandes áreas atingido.`, 'warning');
+      return;
+    }
+
+    if (specialties.some((s) => s.toLowerCase() === cleanSpec.toLowerCase())) {
+      showToast('Esta grande área já existe.', 'warning');
       return;
     }
 
     setAddingSpec(true);
+    const previous = specialties;
     const updatedSpecialties = [...specialties, cleanSpec];
-
-    // Optimistic Update
     setSpecialties(updatedSpecialties);
     setNewSpecialty('');
 
     const { data: { user } } = await supabase.auth.getUser();
     if (user) {
-      // Use JSON.stringify explicitly if strictly needed, but Supabase handles array columns automatically if defined as such.
-      // Based on UserContext, it seems it might be stored as JSON string or array.
-      // Code in UserContext tries to parse JSON, implying it might be stored as text/json.
-      // Let's safe-guard by checking existing logic or just sending the array. 
-      // Best bet: send array, Supabase handles it if column is jsonb/array.
-      // If it was stored as string locally in legacy, UserContext handles it.
-      // We will send the array directly.
       const { error } = await supabase
         .from('user_preferences')
         .update({ especialidades: updatedSpecialties })
         .eq('user_id', user.id);
 
       if (error) {
-        console.error('Error adding specialty:', error);
-        alert('Erro ao salvar especialidade.');
-        setSpecialties(specialties); // Revert
+        showToast('Erro ao salvar grande área.', 'error');
+        setSpecialties(previous);
       } else {
         await refreshProfile();
+        showToast('Grande área adicionada.', 'success');
       }
     }
     setAddingSpec(false);
@@ -110,8 +236,9 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
     const specToRemove = specialtyToRemove;
     setSpecialtyToRemove(null);
 
-    const updatedSpecialties = specialties.filter(s => s !== specToRemove);
-    setSpecialties(updatedSpecialties); // Optimistic
+    const previous = specialties;
+    const updatedSpecialties = specialties.filter((s) => s !== specToRemove);
+    setSpecialties(updatedSpecialties);
 
     const { data: { user } } = await supabase.auth.getUser();
     if (user) {
@@ -121,77 +248,86 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
         .eq('user_id', user.id);
 
       if (error) {
-        console.error('Error removing specialty:', error);
-        setSpecialties(specialties); // Revert
+        showToast('Erro ao remover grande área.', 'error');
+        setSpecialties(previous);
       } else {
         await refreshProfile();
+        showToast('Grande área removida.', 'info');
       }
     }
   };
 
   const handleSaveProfile = async () => {
-    if (!tempName.trim()) return;
+    const cleaned = tempName.trim();
+    if (!cleaned) {
+      showToast('Informe um nome válido.', 'warning');
+      return;
+    }
     setLoading(true);
 
     const { error: authError } = await supabase.auth.updateUser({
-      data: { full_name: tempName }
+      data: { full_name: cleaned },
     });
 
     const { data: { user } } = await supabase.auth.getUser();
     if (user) {
-      const { error: dbError } = await supabase
+      await supabase
         .from('user_preferences')
-        .upsert({ user_id: user.id, nome: tempName });
-
-      if (dbError) console.error('Error updating preferences:', dbError);
+        .upsert({ user_id: user.id, nome: cleaned });
     }
 
     if (authError) {
-      alert('Erro ao atualizar perfil.');
+      showToast('Erro ao atualizar perfil.', 'error');
     } else {
-      // alert('Perfil atualizado com sucesso!'); // Removed as requested
-      setDisplayName(tempName);
-      await refreshProfile(); // Call refreshProfile after successful update
+      setDisplayName(cleaned);
+      await refreshProfile();
       setIsEditingProfile(false);
+      showToast('Perfil atualizado!', 'success');
     }
     setLoading(false);
   };
 
-  const handleSaveExamDate = async () => {
-    if (!tempDate) return;
+  const handleExportData = async () => {
+    setExportingData(true);
+    try {
+      const { data, filename } = await exportUserData();
+      downloadJsonFile(data, filename);
+      showToast('Exportação concluída! O download do arquivo JSON foi iniciado.', 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Não foi possível exportar seus dados agora.', 'error');
+    } finally {
+      setExportingData(false);
+    }
+  };
 
-    // Simple validation: check if date is not in the past (optional, user requested "Non-past")
-    // Let's allow today.
-    const selected = new Date(tempDate + 'T00:00:00'); // append time to avoid timezone shift on just date string
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    if (selected < today) {
-      alert('A data da prova não pode ser no passado.');
+  const handleDeleteAccount = async () => {
+    if (deleteConfirmText.trim().toUpperCase() !== 'EXCLUIR') {
+      showToast('Digite EXCLUIR para confirmar a exclusão permanente.', 'warning');
       return;
     }
 
-    setLoading(true);
-    const { data: { user } } = await supabase.auth.getUser();
-
-    if (user) {
-      // Update user_preferences
-      const { error: prefsError } = await supabase
-        .from('user_preferences')
-        .update({ data_prova: tempDate })
-        .eq('user_id', user.id);
-
-      if (prefsError) {
-        console.error('Error saving exam date:', prefsError);
-        alert('Erro ao salvar data da prova.');
-      } else {
-        await refreshProfile();
-        setIsEditingDate(false);
+    setDeletingAccount(true);
+    try {
+      const result = await deleteUserAccount();
+      if (!result.success) {
+        showToast(result.message || 'Erro ao excluir conta.', 'error');
+        return;
       }
+      setDeleteStep(0);
+      setDeleteConfirmText('');
+      showToast(
+        result.mode === 'local'
+          ? 'Dados locais excluídos com sucesso.'
+          : 'Conta e dados pessoais excluídos com sucesso.',
+        'success'
+      );
+      window.location.href = '/';
+    } catch (err: any) {
+      showToast(err?.message || 'Não foi possível excluir a conta agora.', 'error');
+    } finally {
+      setDeletingAccount(false);
     }
-    setLoading(false);
   };
-
 
   const handleResetApp = async () => {
     setLoading(true);
@@ -199,91 +335,92 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
 
     if (user) {
       try {
-        console.log('Starting app reset for user:', user.id);
-
-        // 1. Fetch user's theme IDs to ensure we clean up all related data strictly by relation
         const { data: userThemes, error: fetchError } = await supabase
           .from('themes')
           .select('id')
           .eq('user_id', user.id);
 
         if (fetchError) throw fetchError;
-
-        const themeIds = userThemes?.map(t => t.id) || [];
+        const themeIds = userThemes?.map((t) => t.id) || [];
 
         if (themeIds.length > 0) {
-          console.log(`Found ${themeIds.length} themes to delete.`);
-
-          // 2. Delete ALL dependencies using theme_ids
-          // 2a. Delete history (theme_reviews)
           const { error: historyError } = await supabase
             .from('theme_reviews')
             .delete()
+            .eq('user_id', user.id)
             .in('theme_id', themeIds);
+          if (historyError) throw historyError;
 
-          if (historyError) {
-            console.error('Error deleting theme_reviews:', historyError);
-            throw historyError;
-          }
-
-          // 2b. Delete revisions (reviews)
           const { error: reviewsError } = await supabase
             .from('reviews')
             .delete()
+            .eq('user_id', user.id)
             .in('theme_id', themeIds);
+          if (reviewsError) throw reviewsError;
 
-          if (reviewsError) {
-            console.error('Error deleting reviews:', reviewsError);
-            throw reviewsError;
-          }
-
-          // 2c. Delete themes
           const { error: themesError } = await supabase
             .from('themes')
             .delete()
+            .eq('user_id', user.id)
             .in('id', themeIds);
-
-          if (themesError) {
-            console.error('Error deleting themes:', themesError);
-            throw themesError;
-          }
-        } else {
-          console.log('No themes found to delete.');
+          if (themesError) throw themesError;
         }
 
-        // 3. Reset preferences
         const { error: prefsError } = await supabase
           .from('user_preferences')
-          .update({
-            onboarding_completed: false
-            // especialidades preserved
-          })
+          .update({ onboarding_completed: false })
           .eq('user_id', user.id);
 
-        // 3b. Reset profiles (Source of Truth)
         const { error: profileError } = await supabase
           .from('profiles')
-          .update({
-            onboarding_completed: false
-          })
+          .update({ onboarding_completed: false })
           .eq('id', user.id);
 
-        if (prefsError || profileError) {
-          console.error('Error updating preferences/profile:', prefsError || profileError);
-          throw prefsError || profileError;
-        }
+        if (prefsError || profileError) throw prefsError || profileError;
 
-        console.log('App reset successful. Refreshing profile...');
         await refreshProfile();
         setIsResetting(false);
-
-
-      } catch (err: any) {
-        console.error('Error resetting app:', err);
-        alert(`Erro ao resetar aplicativo: ${err.message || 'Erro desconhecido'}`);
+        showToast('Progresso resetado. Você pode refazer o onboarding.', 'success');
+      } catch {
+        showToast('Erro ao resetar progresso. Tente novamente.', 'error');
       }
     }
     setLoading(false);
+  };
+
+  const handleRedoOnboarding = async () => {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) return;
+    const { error } = await supabase
+      .from('user_preferences')
+      .update({ onboarding_completed: false })
+      .eq('user_id', user.id);
+
+    const { error: profileError } = await supabase
+      .from('profiles')
+      .update({ onboarding_completed: false })
+      .eq('id', user.id);
+
+    if (error || profileError) {
+      showToast('Erro ao reiniciar onboarding. Tente novamente.', 'error');
+      return;
+    }
+
+    await refreshProfile();
+    onNavigate(View.ONBOARDING);
+  };
+
+  const handleSyncSubscription = async () => {
+    if (loading) return;
+    setLoading(true);
+    try {
+      await refreshProfile();
+      showToast('Status da assinatura sincronizado!', 'success');
+    } catch {
+      showToast('Erro ao sincronizar assinatura.', 'error');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const header = (
@@ -293,394 +430,674 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
   return (
     <PageLayout
       header={header}
+      activeView={View.SETTINGS}
+      onNavigate={onNavigate}
       bottomNav={<Navbar currentView={View.SETTINGS} onNavigate={onNavigate} />}
     >
-      <div className="flex flex-col gap-6 p-4 max-w-md lg:max-w-4xl xl:max-w-5xl mx-auto w-full">
-
-        {/* Profile */}
-        <div>
-          <h3 className="text-slate-500 text-[10px] font-bold uppercase tracking-wider px-2 pb-2 pt-4">Perfil</h3>
+      <div className="flex flex-col gap-6 p-4 sm:p-6 lg:p-8 max-w-[1360px] mx-auto w-full pb-10">
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          {/* Coluna esquerda: Perfil & Provas-Alvo, Grandes Áreas, Banco Local */}
+          <div className="xl:col-span-7 space-y-6">
+        {/* Perfil */}
+        <section>
+          <h3 className="text-slate-500 text-[11px] font-bold uppercase tracking-wider px-2 pb-2">Perfil</h3>
           <div className="flex flex-col overflow-hidden rounded-xl bg-white dark:bg-surface-dark shadow-sm border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
-            {/* Display Name Row */}
             <div className="flex items-center justify-between p-4">
-              <div className="flex items-center gap-4">
-                <div className="flex flex-col">
-                  <p className="font-medium">Nome de Exibição</p>
-                  <p className="text-xs text-slate-500">{displayName || 'Não definido'}</p>
-                </div>
+              <div className="flex flex-col">
+                <p className="font-medium text-slate-900 dark:text-white">Nome de Exibição</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{displayName || 'Não definido'}</p>
               </div>
               <button
+                type="button"
                 onClick={handleEditProfile}
-                className="text-primary text-xs font-bold hover:bg-primary/10 px-3 py-1.5 rounded-lg transition-colors"
+                className="text-primary-dark dark:text-primary-light text-xs font-bold hover:bg-primary/10 px-3 py-1.5 rounded-lg transition-colors"
               >
                 Editar
               </button>
             </div>
 
-            {/* Exam Date Row - NEW */}
-            <div className="flex items-center justify-between p-4">
-              <div className="flex items-center gap-4">
-                <div className="flex flex-col">
-                  <p className="font-medium">Data da Prova</p>
-                  <p className="text-xs text-slate-500">
-                    Defina a data para o cronograma
+            <div className="p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="font-medium text-ink dark:text-[#F5F5F7]">
+                    Provas-Alvo &amp; Calendário Oficial
                   </p>
-                  <p className="text-sm font-bold text-slate-700 dark:text-slate-300 mt-1">
-                    {profile?.data_prova ? new Date(profile.data_prova + 'T00:00:00').toLocaleDateString('pt-BR') : 'Não definida'}
+                  <p className="text-xs text-ink-secondary dark:text-text-muted-dark">
+                    Datas definidas automaticamente pelos editais oficiais e padrão histórico
                   </p>
                 </div>
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light tabular-nums">
+                  Alvo: {selectedCalendar.primaryExam.examId} •{' '}
+                  {new Date(`${selectedCalendar.primaryExamDate}T00:00:00`).toLocaleDateString('pt-BR')}
+                </span>
               </div>
-              <button
-                onClick={() => {
-                  setTempDate(profile?.data_prova || '');
-                  setIsEditingDate(true);
-                }}
-                className="text-primary text-xs font-bold hover:bg-primary/10 px-3 py-1.5 rounded-lg transition-colors"
-              >
-                Editar
-              </button>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" role="group" aria-label="Provas-alvo">
+                {fullCalendar.exams.map((entry) => {
+                  const active = strategyState.selectedExams.includes(entry.examId);
+                  return (
+                    <button
+                      key={entry.examId}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => handleToggleTargetExam(entry.examId)}
+                      className={`text-left p-3 rounded-xl border transition-all space-y-1.5 ${
+                        active
+                          ? 'border-primary bg-[#FFF1F2]/60 dark:bg-[#300809]/60'
+                          : 'border-border-light dark:border-border-dark bg-surface-subtle/50 dark:bg-surface-dark opacity-75 hover:opacity-100'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-display text-sm font-extrabold text-ink dark:text-[#F5F5F7]">
+                          {entry.examId}
+                        </span>
+                        <span
+                          className={`material-symbols-outlined text-lg ${
+                            active ? 'text-primary-dark dark:text-primary-light filled' : 'text-ink-secondary/50'
+                          }`}
+                          aria-hidden="true"
+                        >
+                          {active ? 'check_circle' : 'radio_button_unchecked'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-ink-secondary dark:text-text-muted-dark tabular-nums">
+                        {entry.lastOfficialEdital}: {new Date(`${entry.lastOfficialDate}T00:00:00`).toLocaleDateString('pt-BR')}
+                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <strong className="text-xs font-extrabold text-primary-dark dark:text-primary-light tabular-nums">
+                          {new Date(`${entry.effectiveDate}T00:00:00`).toLocaleDateString('pt-BR')}
+                        </strong>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                            entry.status === 'projected'
+                              ? 'bg-[#FFFBEB] dark:bg-[#2D2008] text-[#B45309] dark:text-[#FBBF24]'
+                              : 'bg-[#ECFDF5] dark:bg-[#0B2922] text-[#047857] dark:text-[#34D399]'
+                          }`}
+                        >
+                          {entry.status === 'projected' ? 'Previsão' : 'Oficial'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* Specialties */}
-        <div>
-          <h3 className="text-slate-500 text-[10px] font-bold uppercase tracking-wider px-2 pb-2 pt-4">Grandes Áreas</h3>
+        {/* Grandes Áreas */}
+        <section>
+          <h3 className="text-slate-500 text-[11px] font-bold uppercase tracking-wider px-2 pb-2">Grandes Áreas</h3>
           <div className="flex flex-col overflow-hidden rounded-xl bg-white dark:bg-surface-dark shadow-sm border border-slate-200 dark:border-slate-800 p-4 gap-4">
-
             <div className="flex flex-wrap gap-2">
-              {specialties.map(spec => (
-                <div key={spec} className="flex items-center gap-1 pl-3 pr-1 py-1 bg-slate-100 dark:bg-slate-800 rounded-full text-sm font-medium text-slate-700 dark:text-slate-300">
+              {specialties.map((spec) => (
+                <div
+                  key={spec}
+                  className="flex items-center gap-1 pl-3 pr-1 py-1 bg-slate-100 dark:bg-slate-800 rounded-full text-sm font-medium text-slate-700 dark:text-slate-200"
+                >
                   <span>{spec}</span>
                   <button
+                    type="button"
                     onClick={() => setSpecialtyToRemove(spec)}
-                    className="p-1 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-full text-slate-400 hover:text-red-500 transition-colors"
+                    aria-label={`Remover ${spec}`}
+                    className="p-1 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-full text-slate-500 hover:text-red-500 transition-colors"
                   >
-                    <span className="material-symbols-outlined text-[16px]">close</span>
+                    <span className="material-symbols-outlined text-[16px]" aria-hidden="true">close</span>
                   </button>
                 </div>
               ))}
               {specialties.length === 0 && (
-                <span className="text-slate-400 text-sm italic py-1">Nenhuma grande área cadastrada.</span>
+                <span className="text-slate-500 text-sm italic py-1">Nenhuma grande área cadastrada.</span>
               )}
             </div>
 
-            <div className="h-px bg-slate-100 dark:bg-slate-800 w-full"></div>
+            <div className="h-px bg-slate-100 dark:bg-slate-800 w-full" />
 
             <div className="flex gap-2">
+              <label htmlFor="new-specialty-input" className="sr-only">Adicionar grande área</label>
               <input
+                id="new-specialty-input"
                 type="text"
+                maxLength={MAX_SPECIALTY_LENGTH}
                 value={newSpecialty}
                 onChange={(e) => setNewSpecialty(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && handleAddSpecialty()}
                 placeholder="Adicionar grande área..."
-                className="flex-1 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm outline-none focus:border-primary focus:ring-1 focus:ring-primary transition-all"
+                className="flex-1 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm outline-none focus:border-primary"
               />
               <button
+                type="button"
                 onClick={handleAddSpecialty}
                 disabled={!newSpecialty.trim() || addingSpec}
+                aria-label="Adicionar grande área"
                 className="bg-primary hover:bg-primary-dark text-white rounded-lg px-3 py-2 flex items-center justify-center disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 {addingSpec ? (
-                  <span className="material-symbols-outlined text-[20px] animate-spin">progress_activity</span>
+                  <span className="material-symbols-outlined text-[20px] animate-spin" aria-hidden="true">progress_activity</span>
                 ) : (
-                  <span className="material-symbols-outlined text-[20px]">add</span>
+                  <span className="material-symbols-outlined text-[20px]" aria-hidden="true">add</span>
                 )}
               </button>
             </div>
-
           </div>
-        </div>
+        </section>
 
-        {/* Subscription Status - NEW SECTION */}
+        {/* Banco de Dados Local & Backup (somente Modo Local) */}
+        {isLocalMode && (
+          <section>
+            <h3 className="text-slate-500 text-[11px] font-bold uppercase tracking-wider px-2 pb-2 pt-2">
+              Banco de Dados Local &amp; Backup
+            </h3>
+            <div className="flex flex-col overflow-hidden rounded-xl bg-white dark:bg-surface-dark shadow-sm border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+              <div className="p-4 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={`size-10 flex items-center justify-center rounded-lg shrink-0 ${
+                        diskHealth?.ok && diskHealth.connected
+                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400'
+                          : 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined" aria-hidden="true">
+                        {diskHealth?.ok && diskHealth.connected ? 'verified_user' : 'storage'}
+                      </span>
+                    </div>
+                    <div className="space-y-0.5">
+                      <p className="font-semibold text-sm text-slate-900 dark:text-white">
+                        {checkingDisk
+                          ? 'Verificando integridade do banco...'
+                          : diskHealth?.ok && diskHealth.connected
+                            ? 'Banco em disco íntegro e sincronizado'
+                            : 'Salvamento apenas no navegador'}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {diskHealth?.ok && diskHealth.connected
+                          ? 'Salvo automaticamente em data/medstudium-db.json com backup diário.'
+                          : diskHealth?.error || 'Inicie com npm run dev para ativar gravação automática no disco.'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleManualDiskSync}
+                    disabled={syncingDisk}
+                    className="shrink-0 px-3 py-1.5 rounded-lg bg-primary/10 hover:bg-primary/20 text-primary-dark dark:text-primary-light text-xs font-bold transition-colors disabled:opacity-60"
+                  >
+                    {syncingDisk ? 'Salvando...' : 'Salvar agora'}
+                  </button>
+                </div>
+
+                {diskHealth?.ok && diskHealth.connected && diskHealth.stats && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                    <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800 px-3 py-2 text-center">
+                      <p className="font-display text-base font-extrabold tabular-nums text-slate-900 dark:text-white">
+                        {diskHealth.stats.themes}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Temas</p>
+                    </div>
+                    <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800 px-3 py-2 text-center">
+                      <p className="font-display text-base font-extrabold tabular-nums text-slate-900 dark:text-white">
+                        {diskHealth.stats.reviews}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Revisões</p>
+                    </div>
+                    <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800 px-3 py-2 text-center">
+                      <p className="font-display text-base font-extrabold tabular-nums text-slate-900 dark:text-white">
+                        {diskHealth.stats.completedLessons}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Aulas</p>
+                    </div>
+                    <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800 px-3 py-2 text-center">
+                      <p className="font-display text-base font-extrabold tabular-nums text-slate-900 dark:text-white">
+                        {diskHealth.stats.mockExams}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Simulados</p>
+                    </div>
+                  </div>
+                )}
+
+                {diskHealth?.ok && diskHealth.connected && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    Backups diários salvos: <strong className="text-slate-700 dark:text-slate-200">{diskHealth.backupsCount ?? 0}</strong>
+                    {diskHealth.lastSavedAt
+                      ? ` • Última gravação: ${new Date(diskHealth.lastSavedAt).toLocaleString('pt-BR')}`
+                      : ''}
+                    {diskHealth.recoveredFromBackup ? ' • Recuperado automaticamente de backup!' : ''}
+                  </p>
+                )}
+              </div>
+
+              <input
+                ref={backupFileInputRef}
+                type="file"
+                accept="application/json,.json"
+                onChange={handleBackupFileSelected}
+                className="hidden"
+                aria-hidden="true"
+              />
+              <button
+                type="button"
+                onClick={() => backupFileInputRef.current?.click()}
+                className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors"
+              >
+                <div className="flex items-center gap-4">
+                  <div className="size-10 flex items-center justify-center rounded-lg bg-primary/10 text-primary-dark dark:text-primary-light">
+                    <span className="material-symbols-outlined" aria-hidden="true">upload_file</span>
+                  </div>
+                  <div className="text-left">
+                    <p className="font-medium text-slate-900 dark:text-white">Restaurar Backup (JSON)</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Recupere temas, revisões, cronograma e simulados de um arquivo salvo
+                    </p>
+                  </div>
+                </div>
+                <span className="material-symbols-outlined text-slate-400" aria-hidden="true">chevron_right</span>
+              </button>
+            </div>
+          </section>
+        )}
+          </div>
+
+          {/* Coluna direita: Meu Plano, Aparência, Conta, LGPD, Jurídico */}
+          <div className="xl:col-span-5 space-y-6">
+        {/* Meu Plano */}
         <SubscriptionStatusCard onNavigate={onNavigate} />
 
-        {/* Account Actions */}
-        <div>
-          <h3 className="text-slate-500 text-[10px] font-bold uppercase tracking-wider px-2 pb-2 pt-4">Conta</h3>
+        {/* Aparência */}
+        <section>
+          <h3 className="text-slate-500 text-[11px] font-bold uppercase tracking-wider px-2 pb-2">Aparência</h3>
+          <div className="flex flex-col overflow-hidden rounded-xl bg-white dark:bg-surface-dark shadow-sm border border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between p-4">
+              <div className="flex items-center gap-4">
+                <div className="size-10 flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800">
+                  <span className="material-symbols-outlined" aria-hidden="true">{isDarkMode ? 'dark_mode' : 'light_mode'}</span>
+                </div>
+                <p className="font-medium text-slate-900 dark:text-white">Modo Escuro</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={isDarkMode}
+                aria-label="Alternar modo escuro"
+                onClick={onToggleTheme}
+                className={`w-12 h-6 rounded-full transition-colors relative ${isDarkMode ? 'bg-primary' : 'bg-slate-300'}`}
+              >
+                <span className={`absolute top-1 size-4 bg-white rounded-full transition-all shadow-sm ${isDarkMode ? 'left-7' : 'left-1'}`} />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Privacidade & Dados (LGPD) */}
+        <section>
+          <h3 className="text-slate-500 text-[11px] font-bold uppercase tracking-wider px-2 pb-2">
+            Privacidade &amp; Dados (LGPD)
+          </h3>
           <div className="flex flex-col overflow-hidden rounded-xl bg-white dark:bg-surface-dark shadow-sm border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
             <button
-              onClick={async () => {
-                console.log('[profile] refazer onboarding clicked');
-                const { data: { user } } = await supabase.auth.getUser();
-                if (user) {
-                  const { error } = await supabase
-                    .from('user_preferences')
-                    .update({
-                      onboarding_completed: false
-                    })
-                    .eq('user_id', user.id);
-
-                  // Also update 'profiles' as it is the source of truth for UserContext
-                  const { error: profileError } = await supabase
-                    .from('profiles')
-                    .update({
-                      onboarding_completed: false
-                    })
-                    .eq('id', user.id);
-
-                  if (error || profileError) {
-                    console.error('[profile] Error resetting onboarding:', error || profileError);
-                    alert('Erro ao resetar onboarding. Tente novamente.');
-                    return;
-                  }
-
-                  console.log('[profile] onboarding_completed set to false');
-                  await refreshProfile();
-                  onNavigate(View.ONBOARDING);
-
-                }
-              }}
-              className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+              type="button"
+              onClick={handleExportData}
+              disabled={exportingData}
+              className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors disabled:opacity-60"
             >
               <div className="flex items-center gap-4">
-                <div className="size-10 flex items-center justify-center rounded-lg bg-blue-100 text-blue-600 dark:bg-blue-900/30 dark:text-blue-400">
-                  <span className="material-symbols-outlined">restart_alt</span>
+                <div className="size-10 flex items-center justify-center rounded-lg bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400">
+                  <span className="material-symbols-outlined" aria-hidden="true">download</span>
                 </div>
                 <div className="text-left">
-                  <p className="font-medium text-slate-900 dark:text-white">Refazer Onboarding</p>
-                  <p className="text-xs text-slate-500">Reinicia o tutorial de boas-vindas</p>
+                  <p className="font-medium text-slate-900 dark:text-white">Exportar meus dados (JSON)</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Baixe gratuitamente perfil, temas, revisões e consentimentos (LGPD art. 18)
+                  </p>
                 </div>
               </div>
-              <span className="material-symbols-outlined text-slate-400">chevron_right</span>
-            </button>
-
-            <button
-              onClick={async () => {
-                if (loading) return;
-                const confirm = window.confirm('Deseja verificar o status da sua assinatura?');
-                if (!confirm) return;
-
-                setLoading(true);
-                try {
-                  await refreshProfile();
-                  alert('Status sincronizado! Se você realizou um pagamento recentemente, ele deve aparecer agora.');
-                } catch (e: any) {
-                  console.error(e);
-                  alert('Erro ao sincronizar. Tente novamente.');
-                } finally {
-                  setLoading(false);
-                }
-              }}
-              className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-            >
-              <div className="flex items-center gap-4">
-                <div className="size-10 flex items-center justify-center rounded-lg bg-indigo-100 text-indigo-600 dark:bg-indigo-900/30 dark:text-indigo-400">
-                  <span className="material-symbols-outlined">sync</span>
-                </div>
-                <div className="text-left">
-                  <p className="font-medium text-slate-900 dark:text-white">Sincronizar Assinatura</p>
-                  <p className="text-xs text-slate-500">Atualizar status do plano</p>
-                </div>
-              </div>
-              {loading ? (
-                <span className="material-symbols-outlined animate-spin text-slate-400 py-1">refresh</span>
+              {exportingData ? (
+                <span className="material-symbols-outlined animate-spin text-slate-400" aria-hidden="true">progress_activity</span>
               ) : (
-                <span className="material-symbols-outlined text-slate-400">chevron_right</span>
+                <span className="material-symbols-outlined text-slate-400" aria-hidden="true">chevron_right</span>
               )}
             </button>
 
             <button
-              onClick={() => setIsResetting(true)}
-              className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+              type="button"
+              onClick={() => {
+                setDeleteConfirmText('');
+                setDeleteStep(1);
+              }}
+              className="flex items-center justify-between p-4 hover:bg-red-50/50 dark:hover:bg-red-900/10 transition-colors"
             >
               <div className="flex items-center gap-4">
-                <div className="size-10 flex items-center justify-center rounded-lg bg-red-100 text-red-600 dark:bg-red-900/30 dark:text-red-400">
-                  <span className="material-symbols-outlined">delete_forever</span>
+                <div className="size-10 flex items-center justify-center rounded-lg bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400">
+                  <span className="material-symbols-outlined" aria-hidden="true">person_remove</span>
                 </div>
                 <div className="text-left">
-                  <p className="font-medium text-red-600">Resetar Tudo</p>
-                  <p className="text-xs text-slate-500">Apaga dados e reinicia do zero</p>
+                  <p className="font-medium text-red-700 dark:text-red-400">Excluir minha conta permanentemente</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Remove sua conta e dados pessoais (sujeito a retenções legais mínimas)
+                  </p>
                 </div>
               </div>
-              <span className="material-symbols-outlined text-slate-400">chevron_right</span>
+              <span className="material-symbols-outlined text-slate-400" aria-hidden="true">chevron_right</span>
+            </button>
+          </div>
+        </section>
+
+        {/* Conta */}
+        <section>
+          <h3 className="text-slate-500 text-[11px] font-bold uppercase tracking-wider px-2 pb-2">Conta</h3>
+          <div className="flex flex-col overflow-hidden rounded-xl bg-white dark:bg-surface-dark shadow-sm border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+            <button
+              type="button"
+              onClick={handleRedoOnboarding}
+              className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors"
+            >
+              <div className="flex items-center gap-4">
+                <div className="size-10 flex items-center justify-center rounded-lg bg-[#FFF1F2] text-primary-dark dark:bg-[#300809] dark:text-primary-light">
+                  <span className="material-symbols-outlined" aria-hidden="true">restart_alt</span>
+                </div>
+                <div className="text-left">
+                  <p className="font-medium text-slate-900 dark:text-white">Refazer Onboarding</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Reconfigura prova, áreas e disponibilidade</p>
+                </div>
+              </div>
+              <span className="material-symbols-outlined text-slate-400" aria-hidden="true">chevron_right</span>
             </button>
 
             <button
-              onClick={async () => {
-                await supabase.auth.signOut();
-                // App.tsx handles state change
-              }}
-              className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+              type="button"
+              onClick={handleSyncSubscription}
+              className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors"
             >
               <div className="flex items-center gap-4">
-                <div className="size-10 flex items-center justify-center rounded-lg bg-red-100 text-red-600">
-                  <span className="material-symbols-outlined">logout</span>
+                <div className="size-10 flex items-center justify-center rounded-lg bg-[#FFF1F2] text-primary-dark dark:bg-[#300809] dark:text-primary-light">
+                  <span className="material-symbols-outlined" aria-hidden="true">sync</span>
                 </div>
                 <div className="text-left">
-                  <p className="font-medium text-red-600">Sair</p>
-                  <p className="text-xs text-slate-500">Encerrar sessão</p>
+                  <p className="font-medium text-slate-900 dark:text-white">Sincronizar Assinatura</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Atualizar status do plano</p>
                 </div>
               </div>
-              <span className="material-symbols-outlined text-slate-400">chevron_right</span>
+              {loading ? (
+                <span className="material-symbols-outlined animate-spin text-slate-400" aria-hidden="true">refresh</span>
+              ) : (
+                <span className="material-symbols-outlined text-slate-400" aria-hidden="true">chevron_right</span>
+              )}
             </button>
+
+            <button
+              type="button"
+              onClick={() => setIsResetting(true)}
+              className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors"
+            >
+              <div className="flex items-center gap-4">
+                <div className="size-10 flex items-center justify-center rounded-lg bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400">
+                  <span className="material-symbols-outlined" aria-hidden="true">delete_sweep</span>
+                </div>
+                <div className="text-left">
+                  <p className="font-medium text-amber-700 dark:text-amber-400">Resetar Progresso de Estudo</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Apaga temas e revisões, mantendo sua conta</p>
+                </div>
+              </div>
+              <span className="material-symbols-outlined text-slate-400" aria-hidden="true">chevron_right</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => supabase.auth.signOut()}
+              className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors"
+            >
+              <div className="flex items-center gap-4">
+                <div className="size-10 flex items-center justify-center rounded-lg bg-red-100 text-red-600 dark:bg-red-900/30 dark:text-red-400">
+                  <span className="material-symbols-outlined" aria-hidden="true">logout</span>
+                </div>
+                <div className="text-left">
+                  <p className="font-medium text-red-600 dark:text-red-400">Sair</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Encerrar sessão</p>
+                </div>
+              </div>
+              <span className="material-symbols-outlined text-slate-400" aria-hidden="true">chevron_right</span>
+            </button>
+          </div>
+        </section>
+
+        {/* Jurídico & Suporte */}
+        <section>
+          <h3 className="text-slate-500 text-[11px] font-bold uppercase tracking-wider px-2 pb-2">Jurídico &amp; Suporte</h3>
+          <div className="rounded-xl bg-white dark:bg-surface-dark shadow-sm border border-slate-200 dark:border-slate-800 p-4 space-y-4">
+            <div className="flex flex-wrap gap-x-5 gap-y-2 text-sm font-semibold">
+              <Link to="/termos" className="text-primary-dark dark:text-primary-light hover:underline">Termos de Uso</Link>
+              <Link to="/privacidade" className="text-primary-dark dark:text-primary-light hover:underline">Política de Privacidade (LGPD)</Link>
+              <Link to="/reembolso" className="text-primary-dark dark:text-primary-light hover:underline">Cancelamento e Reembolso (CDC)</Link>
+            </div>
+
+            <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1 leading-relaxed border-t border-slate-100 dark:border-slate-800 pt-3">
+              <p><strong>Suporte:</strong> [E-MAIL SUPORTE]</p>
+              <p><strong>Privacidade / DPO:</strong> [E-MAIL DPO/PRIVACIDADE]</p>
+              <p className="pt-2 text-slate-500 dark:text-slate-400">
+                Aviso educacional (CFM Res. nº 2.454/2026): plataforma de apoio ao estudo para residência médica. Não substitui orientação médica, diagnóstico ou diretrizes oficiais.
+              </p>
+              {isLocalMode && (
+                <p className="pt-1 text-amber-700 dark:text-amber-300 font-medium">
+                  Ambiente atual: Modo Local (dados salvos apenas neste navegador).
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
           </div>
         </div>
 
-        {/* Appearance */}
-        <div>
-          <h3 className="text-slate-500 text-[10px] font-bold uppercase tracking-wider px-2 pb-2 pt-4">Aparência</h3>
-          <div className="flex flex-col overflow-hidden rounded-xl bg-white dark:bg-surface-dark shadow-sm border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
-            <div className="flex items-center justify-between p-4">
-              <div className="flex items-center gap-4">
-                <div className="size-10 flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800">
-                  <span className="material-symbols-outlined">{isDarkMode ? 'dark_mode' : 'light_mode'}</span>
-                </div>
-                <p className="font-medium">Modo Escuro</p>
-              </div>
+        {/* Modal Editar Perfil */}
+        <ModalBase isOpen={isEditingProfile} onClose={() => setIsEditingProfile(false)} title="Editar Perfil">
+          <div className="p-6 flex flex-col gap-4">
+            <div>
+              <label htmlFor="settings-display-name" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Nome Completo</label>
+              <input
+                id="settings-display-name"
+                type="text"
+                value={tempName}
+                onChange={(e) => setTempName(e.target.value)}
+                className="w-full bg-slate-100 dark:bg-slate-800 rounded-lg p-3 outline-none focus:ring-2 focus:ring-primary/50"
+              />
+            </div>
+            <div className="flex gap-2 justify-end mt-2">
               <button
-                onClick={onToggleTheme}
-                className={`w-12 h-6 rounded-full transition-colors relative ${isDarkMode ? 'bg-primary' : 'bg-slate-200'}`}
+                type="button"
+                onClick={() => setIsEditingProfile(false)}
+                className="px-4 py-2 text-slate-600 dark:text-slate-300 font-bold hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
               >
-                <div className={`absolute top-1 size-4 bg-white rounded-full transition-all shadow-sm ${isDarkMode ? 'left-7' : 'left-1'}`}></div>
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveProfile}
+                disabled={loading}
+                className="px-4 py-2 bg-primary text-white font-bold rounded-lg hover:bg-primary-dark disabled:opacity-50"
+              >
+                {loading ? 'Salvando...' : 'Salvar'}
               </button>
             </div>
           </div>
-        </div>
+        </ModalBase>
 
-        {/* Support Email */}
-        <div className="px-2 pt-2 pb-8">
-          <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-            Email para suporte: <span className="text-slate-700 dark:text-slate-300 font-bold">joaovictor.mteixeira@gmail.com</span>
-          </p>
-        </div>
-
-        {/* Profile Editing Modal */}
-        {isEditingProfile && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-            <div className="bg-white dark:bg-surface-dark rounded-xl shadow-xl w-full max-w-sm p-6 animate-in fade-in zoom-in duration-200">
-              <h3 className="text-lg font-bold mb-4">Editar Perfil</h3>
-              <div className="flex flex-col gap-4">
-                <div>
-                  <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Nome Completo</label>
-                  <input
-                    type="text"
-                    value={tempName}
-                    onChange={(e) => setTempName(e.target.value)}
-                    className="w-full bg-slate-100 dark:bg-slate-800 rounded-lg p-3 outline-none focus:ring-2 focus:ring-primary/50"
-                  />
-                </div>
-                <div className="flex gap-2 justify-end mt-2">
-                  <button
-                    onClick={() => setIsEditingProfile(false)}
-                    className="px-4 py-2 text-slate-500 font-bold hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    onClick={handleSaveProfile}
-                    disabled={loading}
-                    className="px-4 py-2 bg-primary text-white font-bold rounded-lg hover:bg-primary-dark disabled:opacity-50"
-                  >
-                    {loading ? 'Salvando...' : 'Salvar'}
-                  </button>
-                </div>
-              </div>
+        {/* Modal Remover Grande Área */}
+        <ModalBase isOpen={Boolean(specialtyToRemove)} onClose={() => setSpecialtyToRemove(null)} title="Remover Grande Área?">
+          <div className="p-6 text-center space-y-4">
+            <div className="flex items-center justify-center w-12 h-12 mx-auto bg-red-100 dark:bg-red-900/30 rounded-full">
+              <span className="material-symbols-outlined text-red-600 dark:text-red-400 text-2xl" aria-hidden="true">delete</span>
+            </div>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              Tem certeza que deseja remover <strong className="text-slate-900 dark:text-white">"{specialtyToRemove}"</strong>?
+            </p>
+            <div className="flex gap-3">
+              <button
+                type="button"
+                onClick={() => setSpecialtyToRemove(null)}
+                className="flex-1 px-4 py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold rounded-lg"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={executeRemoveSpecialty}
+                className="flex-1 px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg"
+              >
+                Remover
+              </button>
             </div>
           </div>
-        )}
+        </ModalBase>
 
-        {/* Exam Date Editing Modal - NEW */}
-        {isEditingDate && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-            <div className="bg-white dark:bg-surface-dark rounded-xl shadow-xl w-full max-w-sm p-6 animate-in fade-in zoom-in duration-200">
-              <h3 className="text-lg font-bold mb-4">Data da Prova</h3>
-              <div className="flex flex-col gap-4">
-                <div>
-                  <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Selecione a Data</label>
-                  <input
-                    type="date"
-                    value={tempDate}
-                    onChange={(e) => setTempDate(e.target.value)}
-                    className="w-full bg-slate-100 dark:bg-slate-800 rounded-lg p-3 outline-none focus:ring-2 focus:ring-primary/50"
-                  />
-                  <p className="text-[10px] text-slate-500 mt-2">
-                    Esta data será usada para calcular o contador regressivo na tela inicial.
-                  </p>
-                </div>
-                <div className="flex gap-2 justify-end mt-2">
-                  <button
-                    onClick={() => setIsEditingDate(false)}
-                    className="px-4 py-2 text-slate-500 font-bold hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    onClick={handleSaveExamDate}
-                    disabled={loading}
-                    className="px-4 py-2 bg-primary text-white font-bold rounded-lg hover:bg-primary-dark disabled:opacity-50"
-                  >
-                    {loading ? 'Salvando...' : 'Salvar'}
-                  </button>
-                </div>
-              </div>
+        {/* Modal Resetar Progresso */}
+        <ModalBase isOpen={isResetting} onClose={() => setIsResetting(false)} title="Resetar Progresso de Estudo?">
+          <div className="p-6 text-center space-y-4">
+            <div className="flex items-center justify-center w-12 h-12 mx-auto bg-amber-100 dark:bg-amber-900/30 rounded-full">
+              <span className="material-symbols-outlined text-amber-600 dark:text-amber-400 text-2xl" aria-hidden="true">warning</span>
+            </div>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              Esta ação apaga permanentemente seus temas e revisões, mas mantém sua conta e plano ativos.
+            </p>
+            <div className="flex gap-3">
+              <button
+                type="button"
+                onClick={() => setIsResetting(false)}
+                className="flex-1 px-4 py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold rounded-lg"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleResetApp}
+                disabled={loading}
+                className="flex-1 px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg disabled:opacity-50 flex justify-center"
+              >
+                {loading ? <span className="material-symbols-outlined animate-spin text-sm" aria-hidden="true">progress_activity</span> : 'Resetar'}
+              </button>
             </div>
           </div>
-        )}
+        </ModalBase>
 
-        {/* Specialty Removal Confirmation Modal */}
-        {specialtyToRemove && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-            <div className="bg-white dark:bg-surface-dark rounded-xl shadow-xl w-full max-w-sm overflow-hidden animate-in fade-in zoom-in duration-200">
-              <div className="p-6">
-                <div className="flex items-center justify-center w-12 h-12 mx-auto bg-red-100 dark:bg-red-900/30 rounded-full mb-4">
-                  <span className="material-symbols-outlined text-red-600 dark:text-red-400 text-2xl">delete</span>
-                </div>
-                <h3 className="text-lg font-bold text-center mb-2 text-slate-900 dark:text-white">Remover Grande Área?</h3>
-                <p className="text-sm text-center text-slate-500 dark:text-slate-400 mb-6">
-                  Você tem certeza que deseja remover <span className="font-bold text-slate-800 dark:text-slate-200">"{specialtyToRemove}"</span>?
-                </p>
-                <div className="flex gap-3">
-                  <button
-                    onClick={() => setSpecialtyToRemove(null)}
-                    className="flex-1 px-4 py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    onClick={executeRemoveSpecialty}
-                    className="flex-1 px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg shadow-lg shadow-red-600/20 transition-colors"
-                  >
-                    Remover
-                  </button>
-                </div>
+        {/* Modal Multi-etapa Excluir Conta (LGPD Art. 18, VI) */}
+        <ModalBase
+          isOpen={deleteStep > 0}
+          onClose={() => {
+            if (!deletingAccount) {
+              setDeleteStep(0);
+              setDeleteConfirmText('');
+            }
+          }}
+          title={deleteStep === 1 ? 'Excluir Conta Permanentemente?' : 'Confirmação Final'}
+        >
+          {deleteStep === 1 ? (
+            <div className="p-6 space-y-4 text-sm text-slate-600 dark:text-slate-300">
+              <p className="leading-relaxed">
+                Ao excluir sua conta, serão removidos de forma <strong>irreversível</strong>:
+              </p>
+              <ul className="list-disc pl-5 space-y-1 text-xs sm:text-sm">
+                <li>Seu perfil e credenciais de acesso</li>
+                <li>Todos os temas, revisões e estatísticas</li>
+                <li>Suas preferências e registros de consentimento</li>
+              </ul>
+              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 text-xs text-amber-900 dark:text-amber-100">
+                <strong>Retenção legal (LGPD art. 16, I):</strong> registros fiscais/de pagamento e logs de acesso a aplicações (6 meses — Marco Civil da Internet) podem ser preservados estritamente pelo prazo exigido em lei.
+              </div>
+              <p className="text-xs">
+                Recomendamos baixar uma cópia em <strong>Exportar meus dados (JSON)</strong> antes de prosseguir.
+              </p>
+              <div className="flex gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setDeleteStep(0)}
+                  className="flex-1 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDeleteStep(2)}
+                  className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold"
+                >
+                  Continuar
+                </button>
               </div>
             </div>
-          </div>
-        )}
-
-        {/* Reset App Confirmation Modal */}
-        {isResetting && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-            <div className="bg-white dark:bg-surface-dark rounded-xl shadow-xl w-full max-w-sm overflow-hidden animate-in fade-in zoom-in duration-200">
-              <div className="p-6">
-                <div className="flex items-center justify-center w-12 h-12 mx-auto bg-red-100 dark:bg-red-900/30 rounded-full mb-4">
-                  <span className="material-symbols-outlined text-red-600 dark:text-red-400 text-2xl">warning</span>
-                </div>
-                <h3 className="text-lg font-bold text-center mb-2 text-slate-900 dark:text-white">Resetar o Aplicativo?</h3>
-                <p className="text-sm text-center text-slate-500 dark:text-slate-400 mb-6">
-                  Esta ação é irreversível. Todas as suas revisões, temas e progressos serão apagados permanentemente.
-                </p>
-                <div className="flex gap-3">
-                  <button
-                    onClick={() => setIsResetting(false)}
-                    className="flex-1 px-4 py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    onClick={handleResetApp}
-                    disabled={loading}
-                    className="flex-1 px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg shadow-lg shadow-red-600/20 transition-colors disabled:opacity-50 flex justify-center"
-                  >
-                    {loading ? <span className="material-symbols-outlined animate-spin text-sm">progress_activity</span> : 'Confirmar'}
-                  </button>
-                </div>
+          ) : (
+            <div className="p-6 space-y-4">
+              <p className="text-sm text-slate-600 dark:text-slate-300">
+                Para confirmar a exclusão permanente da sua conta, digite <strong className="text-red-600 dark:text-red-400">EXCLUIR</strong> abaixo:
+              </p>
+              <label htmlFor="delete-confirm-input" className="sr-only">Confirmação de exclusão</label>
+              <input
+                id="delete-confirm-input"
+                type="text"
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                placeholder="EXCLUIR"
+                className="w-full p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-red-300 dark:border-red-800 outline-none font-bold text-center tracking-widest uppercase"
+              />
+              <div className="flex gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDeleteStep(1)}
+                  disabled={deletingAccount}
+                  className="flex-1 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold"
+                >
+                  Voltar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDeleteAccount}
+                  disabled={deletingAccount || deleteConfirmText.trim().toUpperCase() !== 'EXCLUIR'}
+                  className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold disabled:opacity-50"
+                >
+                  {deletingAccount ? 'Excluindo...' : 'Excluir Conta'}
+                </button>
               </div>
             </div>
-          </div>
-        )}
+          )}
+        </ModalBase>
 
+        {/* Modal Confirmar Restauração de Backup */}
+        <ModalBase
+          isOpen={Boolean(pendingBackupData)}
+          onClose={() => {
+            if (!restoringBackup) {
+              setPendingBackupData(null);
+              setPendingBackupName('');
+            }
+          }}
+          title="Restaurar Backup?"
+        >
+          <div className="p-6 space-y-4">
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              Você está prestes a restaurar os dados do arquivo{' '}
+              <strong className="text-slate-900 dark:text-white break-all">{pendingBackupName}</strong>.
+              Os dados locais atuais serão substituídos pelo conteúdo deste backup e salvos imediatamente no disco.
+            </p>
+            <div className="flex gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingBackupData(null);
+                  setPendingBackupName('');
+                }}
+                disabled={restoringBackup}
+                className="flex-1 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmRestoreBackup}
+                disabled={restoringBackup}
+                className="flex-1 py-2.5 rounded-xl bg-primary hover:bg-primary-dark text-white font-bold disabled:opacity-50"
+              >
+                {restoringBackup ? 'Restaurando...' : 'Confirmar Restauração'}
+              </button>
+            </div>
+          </div>
+        </ModalBase>
       </div>
     </PageLayout>
   );

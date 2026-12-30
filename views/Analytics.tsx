@@ -1,234 +1,212 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { View } from '../types';
 import { Navbar, Header } from '../components/Layout';
 import { PageLayout } from '../components/PageLayout';
+import { ModalBase } from '../components/ModalBase';
 import { supabase } from '../supabase';
 import { useUser } from '../contexts/UserContext';
 import { useAccess, Feature } from '../lib/planAccess';
+import {
+  computeAnalytics,
+  type AnalyticsPeriod,
+  type AnalyticsReviewRow,
+  type AnalyticsThemeRow,
+} from '../lib/analytics';
+import {
+  computeExamStrategy,
+  loadExamStrategy,
+  saveExamStrategy,
+  type ExamId,
+  type StudentThemeRow,
+  type TargetAccuracy,
+} from '../lib/examIntelligence';
+import { PeriodFilterPills } from '../components/analytics/PeriodFilterPills';
+import { AccuracyTrendChart } from '../components/analytics/AccuracyTrendChart';
+import { ConsistencyHeatmap } from '../components/analytics/ConsistencyHeatmap';
+import { SrsAndLoadSection } from '../components/analytics/SrsAndLoadSection';
+import { AreaBreakdownCard } from '../components/analytics/AreaBreakdownCard';
+import { FocusThemesCard } from '../components/analytics/FocusThemesCard';
+import { MockExamsPanel } from '../components/exams/MockExamsPanel';
+import type { AddMockExamInput } from '../lib/mockExams';
 
+type AnalyticsTab = 'temas' | 'simulados';
+
+const parseAnalyticsTab = (search: string): AnalyticsTab => {
+  const raw = new URLSearchParams(search).get('tab');
+  return raw === 'simulados' ? 'simulados' : 'temas';
+};
 
 interface Props {
-  onNavigate: (view: View) => void;
+  onNavigate: (view: View, themeId?: string) => void;
   onHistory: () => void;
 }
 
 const Analytics: React.FC<Props> = ({ onNavigate, onHistory }) => {
+  const navigate = useNavigate();
+  const location = useLocation();
   const { session, profile, dataVersion } = useUser();
   const { canAccess } = useAccess();
-  // removed isPremium from destructuring above since we use canAccess now
-  const [effortByArea, setEffortByArea] = useState<{ area: string; percentage: number }[]>([]);
-  const [accuracyByArea, setAccuracyByArea] = useState<{ area: string; percentage: number; totalQuestions: number }[]>([]);
-  const [generalAccuracy, setGeneralAccuracy] = useState<number | null>(null);
-  const [totalQuestionsAnswered, setTotalQuestionsAnswered] = useState<number>(0);
-  const [showInfoModal, setShowInfoModal] = useState(false);
 
-  // CHANGED: State now holds Themes instead of Area summaries
-  const [focusThemes, setFocusThemes] = useState<{
-    id: string;
-    name: string;
-    specialty: string;
-    area: string;
-    difficulty: string;
-    accuracy: number;
-    totalQuestions: number;
-  }[]>([]);
-
+  const [activeTab, setActiveTab] = useState<AnalyticsTab>(() => parseAnalyticsTab(location.search));
+  const [incomingPreset, setIncomingPreset] = useState<Partial<AddMockExamInput> | null>(null);
+  const [period, setPeriod] = useState<AnalyticsPeriod>('30d');
+  const [strategyState, setStrategyState] = useState(() => loadExamStrategy());
+  const targetAccuracy: TargetAccuracy = strategyState.targetAccuracy;
+  const [rawThemes, setRawThemes] = useState<AnalyticsThemeRow[]>([]);
+  const [rawReviews, setRawReviews] = useState<AnalyticsReviewRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [showInfoModal, setShowInfoModal] = useState(false);
 
-  const fetchAnalytics = async (userId: string) => {
+  useEffect(() => {
+    setActiveTab(parseAnalyticsTab(location.search));
+  }, [location.search]);
+
+  useEffect(() => {
+    const statePreset = (location.state as { mockExamPreset?: Partial<AddMockExamInput> } | null)
+      ?.mockExamPreset;
+    if (statePreset) {
+      setIncomingPreset(statePreset);
+      setActiveTab('simulados');
+      navigate(`${location.pathname}?tab=simulados`, { replace: true, state: null });
+      return;
+    }
+
+    const params = new URLSearchParams(location.search);
+    const inst = params.get('institution');
+    if (inst) {
+      setIncomingPreset({
+        kind: params.get('kind') === 'simulado' ? 'simulado' : 'prova_antiga',
+        institution: inst,
+        title: params.get('title') || undefined,
+      });
+      setActiveTab('simulados');
+    }
+  }, [location.state, location.search, location.pathname, navigate]);
+
+  const handleTabChange = (nextTab: AnalyticsTab) => {
+    setActiveTab(nextTab);
+    navigate(`/desempenho?tab=${nextTab}`, { replace: true });
+  };
+
+  const handleChangeTarget = (nextTarget: TargetAccuracy) => {
+    const saved = saveExamStrategy({ ...strategyState, targetAccuracy: nextTarget });
+    setStrategyState(saved);
+  };
+
+  const fetchAnalytics = useCallback(async (userId: string) => {
     try {
       setLoading(true);
-      // Fetch Reviews for General Accuracy Calculation & Effort by Area
-      const { data: reviewsData, error: reviewsError } = await supabase
-        .from('reviews')
-        .select(`
-            id,
-            theme_id,
-            taxa_acerto,
-            data_realizada,
-            themes!inner (
-              user_id,
-              grande_area
-            )
-          `)
-        .eq('themes.user_id', userId)
-        .not('data_realizada', 'is', null);
+      setError(null);
 
-      if (reviewsError) throw reviewsError;
-
-      // Fetch Themes with all details needed (Still needed for Focus Themes)
+      // Query simples sem join inner (seguro para Supabase online e Modo Local Admin)
       const { data: themesData, error: themesError } = await supabase
         .from('themes')
-        .select(`
-          id, 
-          nome, 
-          especialidade, 
-          grande_area, 
-          taxa_acerto, 
-          dificuldade, 
-          total_questoes,
-          acertos
-        `)
+        .select(
+          'id, nome, especialidade, grande_area, taxa_acerto, dificuldade, total_questoes, acertos, srs_level, proxima_revisao, ultima_revisao, created_at'
+        )
         .eq('user_id', userId);
 
       if (themesError) throw themesError;
 
-      if (themesData) {
-        // --- General Accuracy Calculation (Real Performance) ---
-        // Formula: (Total Correct / Total Questions) * 100
+      const themesList: AnalyticsThemeRow[] = themesData || [];
+      setRawThemes(themesList);
 
-        const totalCorrect = themesData.reduce((acc, curr) => acc + (curr.acertos || 0), 0);
-        const totalQuestions = themesData.reduce((acc, curr) => acc + (curr.total_questoes || 0), 0);
+      const themeIds = themesList.map((t) => t.id).filter(Boolean);
+      if (themeIds.length > 0) {
+        const { data: reviewsData, error: reviewsError } = await supabase
+          .from('reviews')
+          .select('id, theme_id, data_prevista, data_realizada, taxa_acerto, dificuldade_resultante')
+          .in('theme_id', themeIds)
+          .not('data_realizada', 'is', null);
 
-        setTotalQuestionsAnswered(totalQuestions);
-
-        if (totalQuestions > 0) {
-          const acc = Math.round((totalCorrect / totalQuestions) * 100);
-          setGeneralAccuracy(acc);
-        } else {
-          setGeneralAccuracy(null);
-        }
-
-        // --- Effort by Area (Based on Total Questions) ---
-        // --- Accuracy by Area ---
-
-        // 1. Initialize with user profile specialties
-        const areaEffort: Record<string, number> = {};
-        const areaAccuracyStats: Record<string, { correct: number; total: number }> = {};
-        let totalEffort = 0;
-
-        const userAreas = profile?.especialidades || [];
-        userAreas.forEach(area => {
-          if (!areaEffort[area]) areaEffort[area] = 0;
-          if (!areaAccuracyStats[area]) areaAccuracyStats[area] = { correct: 0, total: 0 };
-        });
-
-        // 2. Sum Total Questions & Correct per Area from Themes
-        // (themes.total_questoes includes Initial + Reviews updates)
-        if (themesData) {
-          themesData.forEach((theme: any) => {
-            const questions = theme.total_questoes || 0;
-            const correct = theme.acertos || 0;
-            const area = theme.grande_area; // Don't default to 'Outros' yet, check exact match first
-
-            // Strict Filter: Only count if area is in user's current list
-            if (area && areaEffort[area] !== undefined) {
-              // Effort
-              areaEffort[area] += questions;
-              totalEffort += questions;
-
-              // Accuracy Stats
-              areaAccuracyStats[area].correct += correct;
-              areaAccuracyStats[area].total += questions;
-            }
-          });
-        }
-
-        // 3. Transform to Chart Data (Effort)
-        const chartData = Object.keys(areaEffort)
-          .map(area => ({
-            area,
-            percentage: totalEffort > 0 ? Math.round((areaEffort[area] / totalEffort) * 100) : 0
-          }))
-          .sort((a, b) => b.percentage - a.percentage);
-
-        setEffortByArea(chartData);
-
-        // 4. Transform to Chart Data (Accuracy)
-        const accuracyData = Object.keys(areaAccuracyStats)
-          .map(area => {
-            const stats = areaAccuracyStats[area];
-            return {
-              area,
-              percentage: stats.total > 0 ? Math.round((stats.correct / stats.total) * 100) : 0,
-              totalQuestions: stats.total
-            };
-          })
-          // Sort by percentage desc, but put areas with 0 questions at the end
-          .sort((a, b) => {
-            if (a.totalQuestions === 0 && b.totalQuestions > 0) return 1;
-            if (b.totalQuestions === 0 && a.totalQuestions > 0) return -1;
-            return b.percentage - a.percentage;
-          });
-
-        setAccuracyByArea(accuracyData);
-
-        // --- Focus Themes Logic ---
-        const criticalThemes = themesData.filter((theme: any) => {
-          const diff = (theme.dificuldade || '').toLowerCase();
-          const isHard = diff === 'difícil' || diff === 'dificil';
-          const themeAcc = theme.taxa_acerto || 0;
-          // Use calculated accuracy or fallback
-          const targetAcc = totalQuestions > 0 ? Math.round((totalCorrect / totalQuestions) * 100) : 0;
-          const isLowAccuracy = targetAcc > 0 && themeAcc < targetAcc;
-
-          return isHard || isLowAccuracy;
-        }).map((theme: any) => ({
-          id: theme.id,
-          name: theme.nome,
-          specialty: theme.especialidade,
-          area: theme.grande_area,
-          difficulty: theme.dificuldade,
-          accuracy: theme.taxa_acerto || 0,
-          totalQuestions: theme.total_questoes || 0
-        }));
-
-        criticalThemes.sort((a: any, b: any) => {
-          const getDiffWeight = (d: string) => {
-            const val = (d || '').toLowerCase();
-            if (val.includes('dif')) return 3;
-            if (val.includes('méd') || val.includes('med')) return 2;
-            return 1;
-          };
-          const weightA = getDiffWeight(a.difficulty);
-          const weightB = getDiffWeight(b.difficulty);
-          if (weightA !== weightB) return weightB - weightA;
-          return a.accuracy - b.accuracy;
-        });
-
-        setFocusThemes(criticalThemes.slice(0, 5));
+        if (reviewsError) throw reviewsError;
+        setRawReviews((reviewsData || []) as AnalyticsReviewRow[]);
       } else {
-        setGeneralAccuracy(null);
-        setTotalQuestionsAnswered(0);
-        setEffortByArea([]);
-        setFocusThemes([]);
+        setRawReviews([]);
       }
-
-    } catch (err) {
-      console.error('Error loading analytics:', err);
-      setError('Não foi possível carregar suas estatísticas');
+    } catch {
+      setError('Não foi possível carregar suas estatísticas.');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session?.user) {
-        fetchAnalytics(session.user.id);
+    const userId = session?.user?.id;
+    if (userId) {
+      fetchAnalytics(userId);
+      return;
+    }
+
+    supabase.auth.getSession().then(({ data: { session: currentSession } }) => {
+      if (currentSession?.user?.id) {
+        fetchAnalytics(currentSession.user.id);
+      } else {
+        setLoading(false);
       }
     });
-  }, [profile, dataVersion]);
+  }, [session?.user?.id, dataVersion, fetchAnalytics]);
 
-  // PROTECT View
+  const summary = useMemo(
+    () =>
+      computeAnalytics({
+        themes: rawThemes,
+        reviews: rawReviews,
+        preferredAreas: profile?.especialidades || [],
+        targetDaysPerWeek: profile?.dias_disponiveis_semana || 5,
+        period,
+        targetAccuracy,
+      }),
+    [rawThemes, rawReviews, profile?.especialidades, profile?.dias_disponiveis_semana, period, targetAccuracy]
+  );
+
+  const examSummary = useMemo(
+    () =>
+      computeExamStrategy({
+        themes: rawThemes as StudentThemeRow[],
+        selectedExams: strategyState.selectedExams,
+        currentBlock: strategyState.currentBlock,
+        completedLessonIds: strategyState.completedLessonIds,
+        lessonThemeLinks: strategyState.lessonThemeLinks,
+        targetAccuracy,
+      }),
+    [rawThemes, strategyState, targetAccuracy]
+  );
+
+  // Gate de recurso Premium (preservado)
   if (!loading && !canAccess(Feature.ADVANCED_ANALYTICS)) {
     return (
       <PageLayout
-        header={<Header title="Análise" subtitle="Recurso Premium" onCalendar={() => onNavigate(View.PLAN)} onHistory={onHistory} />}
+        activeView={View.ANALYTICS}
+        onNavigate={onNavigate}
+        header={
+          <Header
+            title="Estatísticas"
+            subtitle="Recurso Premium"
+            onCalendar={() => onNavigate(View.PLAN)}
+            onHistory={onHistory}
+          />
+        }
         bottomNav={<Navbar currentView={View.ANALYTICS} onNavigate={onNavigate} />}
       >
-        <div className="flex flex-col items-center justify-center p-8 text-center bg-white dark:bg-card-dark m-4 rounded-3xl shadow-lg border border-slate-100 dark:border-slate-800">
-          <div className="size-20 bg-indigo-100 dark:bg-indigo-900/30 rounded-full flex items-center justify-center mb-6">
-            <span className="material-symbols-outlined text-4xl text-indigo-600 dark:text-indigo-400">lock</span>
+        <div className="flex flex-col items-center justify-center p-8 text-center bg-surface-light dark:bg-card-dark m-4 sm:mx-auto sm:max-w-lg rounded-3xl shadow-xl dark:shadow-card-dark border border-border-light dark:border-border-dark">
+          <div className="size-20 bg-[#FFF1F2] dark:bg-[#300809] rounded-full flex items-center justify-center mb-6 border border-primary/20">
+            <span className="material-symbols-outlined text-4xl text-primary-dark dark:text-primary-light" aria-hidden="true">
+              lock
+            </span>
           </div>
-          <h2 className="text-2xl font-bold text-slate-900 dark:text-white mb-2">Estatísticas Avançadas</h2>
-          <p className="text-slate-500 mb-8 max-w-sm">
-            Desbloqueie análises detalhadas do seu desempenho, esforço por área e pontos fracos com o plano Premium.
+          <h2 className="font-display text-2xl font-bold text-ink dark:text-[#F5F5F7] mb-2">
+            Estatísticas Avançadas
+          </h2>
+          <p className="text-ink-secondary dark:text-text-secondary mb-8 max-w-sm text-sm leading-relaxed">
+            Desbloqueie evolução temporal, mapa de constância, distribuição SRS e priorização de temas com o plano Premium.
           </p>
           <button
+            type="button"
             onClick={() => onNavigate(View.PREMIUM)}
-            className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 px-8 rounded-xl transition-all shadow-lg hover:shadow-indigo-500/25"
+            className="bg-primary hover:bg-primary-dark text-white font-display font-bold py-3 px-8 rounded-full transition-all shadow-glow-primary"
           >
             Desbloquear Premium
           </button>
@@ -237,289 +215,468 @@ const Analytics: React.FC<Props> = ({ onNavigate, onHistory }) => {
     );
   }
 
+  const { kpis } = summary;
+  const heroAcc = kpis.generalAccuracy;
+  const heroBadgeColor =
+    heroAcc === null
+      ? 'bg-white/10 text-[#B4B6C0]'
+      : heroAcc >= targetAccuracy
+        ? 'bg-[#059669]/20 text-[#34D399]'
+        : heroAcc >= 60
+          ? 'bg-[#D97706]/20 text-[#FBBF24]'
+          : 'bg-primary/25 text-[#FF5C6C]';
+  const heroBarColor =
+    heroAcc === null
+      ? 'bg-white/25'
+      : heroAcc >= targetAccuracy
+        ? 'bg-[#34D399]'
+        : heroAcc >= 60
+          ? 'bg-[#FBBF24]'
+          : 'bg-primary';
+
   return (
     <PageLayout
+      activeView={View.ANALYTICS}
+      onNavigate={onNavigate}
       header={
-        <Header
-          title="Análise"
-          subtitle="Seu progresso"
-          onCalendar={() => onNavigate(View.PLAN)}
-          onInfo={() => setShowInfoModal(true)}
-        />
+        <div className="flex flex-col">
+          <Header
+            title="Desempenho"
+            subtitle="Seu progresso"
+            onHistory={onHistory}
+            onCalendar={() => onNavigate(View.PLAN)}
+            onInfo={() => setShowInfoModal(true)}
+          />
+          <div
+            role="tablist"
+            aria-label="Seções de desempenho"
+            className="border-b border-border-light dark:border-border-dark bg-surface-light/90 dark:bg-background-dark/90"
+          >
+            <div className="flex items-center justify-between gap-3 px-4 sm:px-6 lg:px-8 py-3 overflow-x-auto no-scrollbar max-w-[1440px] mx-auto w-full">
+            <div className="flex gap-2">
+              {[
+                { id: 'temas' as const, label: 'Temas & Revisões' },
+                { id: 'simulados' as const, label: 'Simulados & Provas' },
+              ].map((tab) => {
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => handleTabChange(tab.id)}
+                    className={`rounded-full px-4 py-2 text-xs font-bold whitespace-nowrap border transition-all shrink-0 ${
+                      isActive
+                        ? 'bg-primary text-white border-primary shadow-glow-primary'
+                        : 'bg-surface-subtle dark:bg-surface-highlight text-ink-secondary dark:text-text-secondary border-border-light dark:border-border-dark hover:border-border-dark-strong'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div
+              role="group"
+              aria-label="Meta de acerto"
+              className="hidden sm:inline-flex items-center gap-1 p-1 rounded-full bg-surface-subtle dark:bg-surface-highlight border border-border-light dark:border-border-dark shrink-0"
+            >
+              <span className="text-[11px] font-bold text-ink-secondary dark:text-text-muted-dark px-2">
+                Meta:
+              </span>
+              {([80, 90] as TargetAccuracy[]).map((goal) => (
+                <button
+                  key={goal}
+                  type="button"
+                  aria-pressed={targetAccuracy === goal}
+                  onClick={() => handleChangeTarget(goal)}
+                  className={`px-3 py-1 rounded-full text-xs font-bold tabular-nums transition-colors ${
+                    targetAccuracy === goal
+                      ? 'bg-primary text-white shadow-sm'
+                      : 'text-ink-secondary dark:text-text-secondary hover:text-ink dark:hover:text-white'
+                  }`}
+                >
+                  {goal}%
+                </button>
+              ))}
+            </div>
+            </div>
+          </div>
+        </div>
       }
       bottomNav={<Navbar currentView={View.ANALYTICS} onNavigate={onNavigate} />}
     >
-
-      <main className="flex flex-col gap-6 p-4 px-6 w-full relative mx-auto">
-        {loading ? (
-          <div className="flex flex-col items-center justify-center py-12">
-            <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-primary mb-4"></div>
-            <p className="text-slate-500 text-sm">Carregando estatísticas...</p>
+      <main className="flex flex-col gap-6 px-4 sm:px-6 lg:px-8 py-6 pb-10 w-full max-w-[1440px] mx-auto">
+        {activeTab === 'simulados' ? (
+          <MockExamsPanel
+            selectedExams={strategyState.selectedExams}
+            targetAccuracy={targetAccuracy}
+            initialPreset={incomingPreset}
+            onPresetConsumed={() => setIncomingPreset(null)}
+          />
+        ) : loading ? (
+          <div className="flex flex-col gap-6 animate-pulse" aria-label="Carregando estatísticas">
+            <div className="flex gap-2">
+              {[1, 2, 3, 4].map((i) => (
+                <div key={i} className="h-8 w-20 rounded-full bg-surface-subtle dark:bg-surface-highlight" />
+              ))}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {[1, 2, 3, 4].map((i) => (
+                <div key={i} className="h-32 rounded-2xl bg-surface-subtle dark:bg-card-dark border border-border-light dark:border-border-dark" />
+              ))}
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-7 h-72 rounded-2xl bg-surface-subtle dark:bg-card-dark border border-border-light dark:border-border-dark" />
+              <div className="lg:col-span-5 h-72 rounded-2xl bg-surface-subtle dark:bg-card-dark border border-border-light dark:border-border-dark" />
+            </div>
           </div>
         ) : error ? (
-          <div className="rounded-2xl bg-red-50 dark:bg-red-900/10 p-6 border border-red-100 dark:border-red-900/30 text-center">
-            <span className="material-symbols-outlined text-red-500 text-4xl mb-2">error</span>
-            <p className="text-red-600 dark:text-red-400 font-medium">{error}</p>
+          <div
+            role="alert"
+            className="rounded-2xl bg-[#FFF1F2] dark:bg-[#300809]/60 p-6 border border-primary/30 text-center space-y-3"
+          >
+            <span className="material-symbols-outlined text-primary-dark dark:text-primary-light text-4xl" aria-hidden="true">
+              error
+            </span>
+            <p className="text-ink dark:text-[#F5F5F7] font-bold text-sm">{error}</p>
+            <button
+              type="button"
+              onClick={() => session?.user?.id && fetchAnalytics(session.user.id)}
+              className="px-5 py-2.5 rounded-full bg-primary hover:bg-primary-dark text-white text-xs font-bold transition-colors shadow-glow-primary"
+            >
+              Tentar novamente
+            </button>
+          </div>
+        ) : !summary.hasAnyData ? (
+          <div className="bg-surface-light dark:bg-card-dark border border-dashed border-border-light dark:border-border-dark rounded-3xl p-8 sm:p-12 text-center max-w-xl mx-auto my-6">
+            <div className="size-16 mx-auto mb-5 rounded-2xl bg-[#FFF1F2] dark:bg-[#300809] border border-primary/20 flex items-center justify-center text-primary-dark dark:text-primary-light">
+              <span className="material-symbols-outlined text-3xl" aria-hidden="true">
+                analytics
+              </span>
+            </div>
+            <h2 className="font-display text-xl sm:text-2xl font-extrabold text-ink dark:text-[#F5F5F7] mb-2">
+              Suas estatísticas começam aqui
+            </h2>
+            <p className="text-sm text-ink-secondary dark:text-text-secondary mb-6 leading-relaxed">
+              Cadastre seu primeiro tema para acompanhar curva de evolução, constância semanal, domínio SRS e previsão de revisões.
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate(View.ADD_THEME)}
+              className="inline-flex items-center gap-2 px-6 py-3 rounded-full bg-primary hover:bg-primary-dark text-white font-display font-bold text-sm shadow-glow-primary transition-all"
+            >
+              <span className="material-symbols-outlined text-lg" aria-hidden="true">add</span>
+              Adicionar primeiro tema
+            </button>
           </div>
         ) : (
           <>
-            {/* Top Stats Grid: Questions + Accuracy */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-
-              {/* General Accuracy Section */}
-              <section className="rounded-2xl bg-white dark:bg-card-dark p-6 shadow-sm border border-slate-100 dark:border-slate-800 relative overflow-hidden">
-                <div className="relative z-10">
-                  <p className="text-slate-500 text-xs font-semibold uppercase tracking-wider mb-2">Desempenho Geral</p>
-                  <div className="flex items-baseline gap-3">
-                    <h2 className="text-4xl font-extrabold tracking-tight">{generalAccuracy !== null ? `${generalAccuracy}%` : '---'}</h2>
-                    {generalAccuracy !== null && (
-                      <div className={`flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-bold ${generalAccuracy >= 80
-                        ? 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400'
-                        : generalAccuracy >= 60
-                          ? 'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400'
-                          : 'bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400'
-                        }`}>
-                        <span className="material-symbols-outlined text-sm font-bold">
-                          {generalAccuracy >= 80 ? 'trending_up' : generalAccuracy >= 60 ? 'remove' : 'trending_down'}
-                        </span>
-                        <span>
-                          {generalAccuracy >= 80 ? 'Excelente' : generalAccuracy >= 60 ? 'Bom' : 'Atenção'}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                  <p className="mt-2 text-sm text-slate-500">
-                    {generalAccuracy !== null
-                      ? <><span className="text-slate-700 dark:text-slate-300 font-bold">
-                        {generalAccuracy >= 80 ? 'Ótimo trabalho!' : generalAccuracy >= 60 ? 'Continue praticando.' : 'Foque mais nos erros.'}
-                      </span> Mantenha a constância.</>
-                      : <>Comece a estudar para ver suas <span className="text-slate-700 dark:text-slate-300 font-bold">estatísticas</span>.</>
-                    }
-                  </p>
-                </div>
-                <div className="mt-6 h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-700 overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all duration-1000 ${generalAccuracy && generalAccuracy >= 80 ? 'bg-green-500' : generalAccuracy && generalAccuracy >= 60 ? 'bg-amber-500' : 'bg-red-500'
-                      }`}
-                    style={{ width: `${generalAccuracy || 0}%` }}>
-                  </div>
-                </div>
-              </section>
-
-              {/* Total Questions Section */}
-              <section className="rounded-2xl bg-white dark:bg-card-dark p-6 shadow-sm border border-slate-100 dark:border-slate-800 relative overflow-hidden flex flex-col justify-between">
-                <div>
-                  <div className="flex items-center gap-2 mb-2">
-                    <span className="material-symbols-outlined text-primary text-xl">format_list_numbered</span>
-                    <p className="text-slate-500 text-xs font-semibold uppercase tracking-wider">Questões Realizadas</p>
-                  </div>
-                  <h2 className="text-4xl font-extrabold tracking-tight text-slate-900 dark:text-white">
-                    {totalQuestionsAnswered}
-                  </h2>
-                </div>
-                <p className="mt-4 text-sm text-slate-500">
-                  Total acumulado de questões resolvidas em todos os temas.
-                </p>
-              </section>
-
+            {/* Filtro de Período + Meta de Acerto (80% / 90%) */}
+            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+              <div className="flex-1">
+                <PeriodFilterPills
+                  value={period}
+                  onChange={setPeriod}
+                  startDate={summary.periodStartDate}
+                  endDate={summary.periodEndDate}
+                />
+              </div>
+              <div
+                role="group"
+                aria-label="Meta de acerto"
+                className="inline-flex sm:hidden items-center gap-1 p-1 rounded-full bg-surface-subtle dark:bg-surface-highlight border border-border-light dark:border-border-dark self-start"
+              >
+                <span className="text-[11px] font-bold text-ink-secondary dark:text-text-muted-dark px-2">
+                  Meta:
+                </span>
+                {([80, 90] as TargetAccuracy[]).map((goal) => (
+                  <button
+                    key={goal}
+                    type="button"
+                    aria-pressed={targetAccuracy === goal}
+                    onClick={() => handleChangeTarget(goal)}
+                    className={`px-3 py-1 rounded-full text-xs font-bold tabular-nums transition-colors ${
+                      targetAccuracy === goal
+                        ? 'bg-primary text-white shadow-sm'
+                        : 'text-ink-secondary dark:text-text-secondary hover:text-ink dark:hover:text-white'
+                    }`}
+                  >
+                    {goal}%
+                  </button>
+                ))}
+              </div>
             </div>
 
-            {/* Accuracy by Area (New Section) */}
-            <section className="mb-2">
-              <div className="flex items-center justify-between mb-4">
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">Desempenho por Grande Área</h3>
+            {/* Grid de KPIs */}
+            <section
+              aria-label="Indicadores principais"
+              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"
+            >
+              {/* Hero Card: Precisão Geral (Obsidian + Vinho MedCof) */}
+              <div className="relative overflow-hidden rounded-2xl p-5 bg-gradient-to-br from-[#1C1D21] via-[#2A0A0E] to-[#300809] border border-primary/30 shadow-card-dark text-[#F5F5F7] flex flex-col justify-between gap-4">
+                <div
+                  aria-hidden="true"
+                  className="absolute -top-12 -right-12 size-36 rounded-full bg-primary/20 blur-2xl pointer-events-none"
+                />
+                <div className="relative z-10">
+                  <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#B4B6C0] mb-1.5">
+                    Precisão Geral
+                  </p>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-display text-4xl font-extrabold tabular-nums">
+                      {heroAcc !== null ? `${heroAcc}%` : '---'}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${heroBadgeColor}`}>
+                      {heroAcc === null
+                        ? 'Sem questões'
+                        : kpis.accuracyDelta !== null
+                          ? `${kpis.accuracyDelta >= 0 ? '+' : ''}${kpis.accuracyDelta} pts`
+                          : heroAcc >= targetAccuracy
+                            ? 'Na meta'
+                            : heroAcc >= 60
+                              ? 'Evoluindo'
+                              : 'Atenção'}
+                    </span>
+                  </div>
+                </div>
+                <div className="relative z-10 space-y-1.5">
+                  <div className="relative h-1.5 w-full rounded-full bg-white/15 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-700 ${heroBarColor}`}
+                      style={{ width: `${heroAcc ?? 0}%` }}
+                    />
+                    <span
+                      aria-hidden="true"
+                      title={`Meta ${targetAccuracy}%`}
+                      style={{ left: `${targetAccuracy}%` }}
+                      className="absolute top-0 bottom-0 w-0.5 bg-white/75"
+                    />
+                  </div>
+                  <p className="text-[11px] text-[#B4B6C0] tabular-nums">
+                    {kpis.totalQuestions > 0
+                      ? `${kpis.totalCorrect}/${kpis.totalQuestions} acertos acumulados • Meta ${targetAccuracy}%`
+                      : 'Registre questões para medir precisão'}
+                  </p>
+                </div>
               </div>
-              <div className="rounded-2xl bg-white dark:bg-card-dark p-6 shadow-sm border border-slate-100 dark:border-slate-800 space-y-6">
-                {accuracyByArea.length > 0 ? (
-                  accuracyByArea.map(item => (
-                    <div key={item.area} className="group">
-                      <div className="flex justify-between items-end mb-2">
-                        <div className='flex flex-col'>
-                          <span className="text-sm font-bold text-slate-700 dark:text-slate-200">{item.area}</span>
-                          <span className="text-[10px] text-slate-500 font-medium">
-                            {item.totalQuestions} questões
-                          </span>
-                        </div>
-                        <span className={`text-sm font-bold ${item.totalQuestions > 0
-                          ? item.percentage >= 80 ? 'text-green-600 dark:text-green-400'
-                            : item.percentage >= 60 ? 'text-amber-600 dark:text-amber-400'
-                              : 'text-red-500 dark:text-red-400'
-                          : 'text-slate-400'
-                          }`}>
-                          {item.totalQuestions > 0 ? `${item.percentage}%` : '---'}
-                        </span>
-                      </div>
-                      <div className="relative h-2.5 w-full rounded-full bg-slate-100 dark:bg-slate-700 overflow-hidden">
-                        <div
-                          className={`absolute h-full rounded-full transition-all duration-700 ${item.totalQuestions > 0
-                            ? item.percentage >= 80 ? 'bg-green-500'
-                              : item.percentage >= 60 ? 'bg-amber-500'
-                                : 'bg-red-500'
-                            : 'bg-slate-300 dark:bg-slate-600'
-                            }`}
-                          style={{ width: `${item.percentage}%` }}>
-                        </div>
-                      </div>
-                    </div>
-                  ))
-                ) : (
-                  <p className="text-sm text-slate-500 text-center py-4">Estude para ver seu desempenho por área.</p>
-                )}
+
+              {/* Questões Resolvidas */}
+              <div className="rounded-2xl p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark flex flex-col justify-between gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-ink-secondary dark:text-text-muted-dark">
+                    Questões
+                  </p>
+                  <span className="material-symbols-outlined text-primary-dark dark:text-primary-light text-xl" aria-hidden="true">
+                    format_list_numbered
+                  </span>
+                </div>
+                <div>
+                  <p className="font-display text-3xl font-extrabold tabular-nums text-ink dark:text-[#F5F5F7]">
+                    {kpis.totalQuestions}
+                  </p>
+                  <p className="text-xs text-ink-secondary dark:text-text-muted-dark mt-1">
+                    Acumulado em {kpis.totalThemes} {kpis.totalThemes === 1 ? 'tema' : 'temas'}
+                  </p>
+                </div>
+              </div>
+
+              {/* Revisões no Período */}
+              <div className="rounded-2xl p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark flex flex-col justify-between gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-ink-secondary dark:text-text-muted-dark">
+                    Revisões
+                  </p>
+                  <span className="material-symbols-outlined text-primary-dark dark:text-primary-light text-xl" aria-hidden="true">
+                    task_alt
+                  </span>
+                </div>
+                <div>
+                  <p className="font-display text-3xl font-extrabold tabular-nums text-ink dark:text-[#F5F5F7]">
+                    {kpis.reviewsCompleted}
+                  </p>
+                  <p className="text-xs text-ink-secondary dark:text-text-muted-dark mt-1 tabular-nums">
+                    {kpis.onTimeRate !== null
+                      ? `${kpis.onTimeRate}% no prazo`
+                      : kpis.averageReviewAccuracy !== null
+                        ? `Média ${kpis.averageReviewAccuracy}% nas revisões`
+                        : 'No período selecionado'}
+                  </p>
+                </div>
+              </div>
+
+              {/* Constância & Domínio (sem punição) */}
+              <div className="rounded-2xl p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark flex flex-col justify-between gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-ink-secondary dark:text-text-muted-dark">
+                    Constância
+                  </p>
+                  <span className="material-symbols-outlined text-primary-dark dark:text-primary-light text-xl" aria-hidden="true">
+                    calendar_check
+                  </span>
+                </div>
+                <div>
+                  <p className="font-display text-3xl font-extrabold tabular-nums text-ink dark:text-[#F5F5F7]">
+                    {kpis.activeDaysLast7}/{kpis.weeklyTarget}
+                    <span className="text-sm font-semibold text-ink-secondary dark:text-text-muted-dark ml-1">
+                      dias
+                    </span>
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[11px] font-semibold tabular-nums">
+                    <span className="px-2 py-0.5 rounded-full bg-[#ECFDF5] dark:bg-[#0B2922] text-[#047857] dark:text-[#34D399]">
+                      {kpis.masteredCount} dominados
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light">
+                      {kpis.overdueCount} atrasados
+                    </span>
+                  </div>
+                </div>
               </div>
             </section>
 
-            {/* Desktop: 2-column grid for Esforço/Focus. Mobile: stacked */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Effort by Area Section */}
-              <section>
-                <div className="flex items-center justify-between mb-4">
-                  <h3 className="text-base font-bold">Esforço por Área</h3>
+            {/* Resumo compacto Prontidão Bancas MG */}
+            <section className="rounded-2xl p-5 bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-base font-bold text-ink dark:text-[#F5F5F7]">
+                    Prontidão Bancas MG (SCMBH • FELUMA • PSU-MG)
+                  </h3>
+                  <p className="text-xs text-ink-secondary dark:text-text-muted-dark tabular-nums">
+                    {examSummary.sTierTotal - examSummary.sTierCovered} temas de Alta Prevalência pendentes de cobertura
+                  </p>
                 </div>
-                <div className="rounded-2xl bg-white dark:bg-card-dark p-6 shadow-sm border border-slate-100 dark:border-slate-800 space-y-5">
-                  {effortByArea.length > 0 ? (
-                    effortByArea.map(item => (
-                      <div key={item.area} className="group">
-                        <div className="flex justify-between text-xs mb-1.5 font-bold">
-                          <span>{item.area}</span>
-                          <span className="text-slate-500 font-normal">{item.percentage > 0 ? `${item.percentage}%` : 'Sem atividade ainda'}</span>
-                        </div>
-                        <div className="relative h-2 w-full rounded-full bg-slate-100 dark:bg-slate-700/50 overflow-hidden">
-                          <div className="absolute h-full rounded-full bg-primary" style={{ width: `${item.percentage}%` }}></div>
-                        </div>
+                <button
+                  type="button"
+                  onClick={() => navigate('/plano?tab=raiox')}
+                  className="text-xs font-bold text-primary-dark dark:text-primary-light hover:underline inline-flex items-center gap-1"
+                >
+                  <span>Ver Bancas MG</span>
+                  <span className="material-symbols-outlined text-[16px]" aria-hidden="true">arrow_forward</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {(['SCMBH', 'FELUMA', 'PSU-MG'] as ExamId[]).map((examId) => {
+                  const pct = examSummary.readinessByExam[examId] ?? 0;
+                  return (
+                    <div
+                      key={examId}
+                      className="rounded-xl p-3 bg-surface-subtle/60 dark:bg-surface-dark border border-border-light/70 dark:border-border-dark space-y-2"
+                    >
+                      <div className="flex items-center justify-between text-xs font-bold tabular-nums">
+                        <span className="text-ink dark:text-[#F5F5F7]">{examId}</span>
+                        <span className="text-primary-dark dark:text-primary-light">{pct}%</span>
                       </div>
-                    ))
-                  ) : (
-                    <p className="text-sm text-slate-500 text-center py-4">Nenhuma atividade registrada.</p>
-                  )}
-                </div>
-              </section>
-
-              {/* Focus Areas Section (NOW: Focus THEMES) */}
-              <section>
-                <div className="flex items-center gap-2 mb-4">
-                  <span className="flex h-2 w-2 rounded-full bg-red-500 animate-pulse"></span>
-                  <h3 className="text-base font-bold">Áreas de Foco (Temas)</h3>
-                </div>
-
-                {focusThemes.length > 0 ? (
-                  <div className="flex flex-col gap-3">
-                    {focusThemes.map((theme) => (
-                      <div key={theme.id} className="bg-white dark:bg-card-dark rounded-xl p-4 shadow-sm border border-slate-100 dark:border-slate-800 flex items-center justify-between hover:border-red-200 transition-colors">
-                        <div className="flex-1 min-w-0 pr-4">
-                          <h4 className="text-sm font-bold text-slate-900 dark:text-white truncate" title={theme.name}>{theme.name}</h4>
-                          <div className="flex items-center gap-2 mt-1">
-                            <span className="text-xs text-slate-500 dark:text-slate-400 truncate">{theme.specialty}</span>
-                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500">{theme.area}</span>
-                          </div>
-
-                          <div className="flex items-center gap-2 mt-2">
-                            {theme.difficulty && (theme.difficulty.toLowerCase() === 'difícil' || theme.difficulty.toLowerCase() === 'dificil') && (
-                              <span className="text-[10px] font-bold text-red-600 bg-red-50 dark:bg-red-900/20 px-2 py-0.5 rounded-full">
-                                Difícil
-                              </span>
-                            )}
-
-                            {generalAccuracy && theme.accuracy < generalAccuracy && (
-                              <span className="text-[10px] font-bold text-orange-600 bg-orange-50 dark:bg-orange-900/20 px-2 py-0.5 rounded-full">
-                                Abaixo da Média
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex flex-col items-end gap-1">
-                          <span className={`text-xl font-extrabold ${theme.accuracy < 60 ? 'text-red-500' : 'text-orange-500'}`}>
-                            {theme.accuracy}%
-                          </span>
-                          <span className="text-[10px] text-slate-400 font-medium uppercase tracking-wider">Acerto</span>
-                        </div>
+                      <div className="relative h-2 w-full rounded-full bg-surface-light dark:bg-card-dark overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-500 ${
+                            pct >= targetAccuracy ? 'bg-[#059669] dark:bg-[#34D399]' : 'bg-primary'
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                        <span
+                          aria-hidden="true"
+                          style={{ left: `${targetAccuracy}%` }}
+                          className="absolute top-0 bottom-0 w-0.5 bg-ink/40 dark:bg-white/60"
+                        />
                       </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="w-full text-center py-8 text-slate-500 text-sm bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-dashed border-slate-200 dark:border-slate-700">
-                    <p>Nenhum tema crítico identificado.</p>
-                  </div>
-                )}
-              </section>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Evolução de Acertos + Heatmap 12 semanas */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-7">
+                <AccuracyTrendChart
+                  points={summary.accuracySeries}
+                  granularity={summary.accuracySeriesGranularity}
+                  targetAccuracy={targetAccuracy}
+                />
+              </div>
+              <div className="lg:col-span-5">
+                <ConsistencyHeatmap heatmap={summary.heatmap} />
+              </div>
             </div>
+
+            {/* Distribuição SRS + Previsão de Carga 7 dias */}
+            <SrsAndLoadSection
+              srsDistribution={summary.srsDistribution}
+              totalThemes={kpis.totalThemes}
+              upcomingLoad={summary.upcomingLoad}
+            />
+
+            {/* Desempenho & Esforço Unificado por Grande Área */}
+            <AreaBreakdownCard
+              items={summary.areaBreakdown}
+              targetAccuracy={targetAccuracy}
+            />
+
+            {/* Temas de Foco clicáveis */}
+            <FocusThemesCard
+              themes={summary.focusThemes}
+              onSelectTheme={(themeId) => onNavigate(View.THEME_DETAILS, themeId)}
+              onViewPlan={() => onNavigate(View.PLAN)}
+            />
           </>
         )}
       </main>
 
-      {/* Info Modal */}
-      {showInfoModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="bg-white dark:bg-card-dark rounded-2xl shadow-2xl w-full max-w-sm overflow-hidden animate-in zoom-in-50 duration-200 max-h-[85vh] flex flex-col">
-            <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center bg-slate-50/50 dark:bg-slate-800/50">
-              <div className="flex items-center gap-2">
-                <span className="material-symbols-outlined text-primary">info</span>
-                <h3 className="font-bold text-lg dark:text-white">Sobre as Estatísticas</h3>
-              </div>
-              <button
-                onClick={() => setShowInfoModal(false)}
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
-              >
-                <span className="material-symbols-outlined">close</span>
-              </button>
-            </div>
+      {/* Modal Sobre as Estatísticas (ModalBase acessível) */}
+      <ModalBase
+        isOpen={showInfoModal}
+        onClose={() => setShowInfoModal(false)}
+        title="Sobre as Estatísticas"
+        maxWidthClass="max-w-md"
+      >
+        <div className="p-6 space-y-5 text-sm text-ink-secondary dark:text-text-secondary leading-relaxed">
+          <p>
+            Esta área consolida seu histórico real de temas e revisões para apoiar decisões de estudo mais eficientes até a prova.
+          </p>
 
-            <div className="p-6 overflow-y-auto custom-scrollbar">
-              <p className="text-sm text-slate-600 dark:text-slate-300 mb-6 leading-relaxed">
-                Nesta área, você acompanha sua evolução nos estudos de forma clara e organizada.
+          <div className="space-y-4">
+            <div>
+              <h4 className="font-bold text-ink dark:text-[#F5F5F7] mb-1">Precisão Geral e Meta 80%</h4>
+              <p className="text-xs">
+                Total de acertos dividido pelo total acumulado de questões nos seus temas. O marcador de 80% serve como referência prática de alta retenção.
               </p>
-
-              <div className="space-y-6">
-                <div>
-                  <h4 className="text-sm font-bold text-slate-900 dark:text-white mb-2 flex items-center gap-2">
-                    <span className="material-symbols-outlined text-primary text-base">analytics</span>
-                    Precisão Geral
-                  </h4>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    Mostra a porcentagem de acertos considerando todas as questões que você já respondeu. Ela é calculada dividindo o total de acertos pelo total de questões feitas, ajudando você a entender seu nível real de domínio dos conteúdos.
-                  </p>
-                </div>
-
-                <div>
-                  <h4 className="text-sm font-bold text-slate-900 dark:text-white mb-2 flex items-center gap-2">
-                    <span className="material-symbols-outlined text-primary text-base">pie_chart</span>
-                    Esforço por Área
-                  </h4>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    Indica em quais especialidades você mais está se dedicando, com base na quantidade de questões resolvidas em cada uma. Quanto maior a porcentagem, maior foi seu foco naquela área.
-                  </p>
-                </div>
-
-                <div>
-                  <h4 className="text-sm font-bold text-slate-900 dark:text-white mb-2 flex items-center gap-2">
-                    <span className="material-symbols-outlined text-primary text-base">target</span>
-                    Áreas de Foco (Temas)
-                  </h4>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    Destaca os temas em que seu desempenho está mais baixo ou que exigem mais atenção, ajudando você a priorizar suas revisões.
-                  </p>
-                </div>
-
-                <div className="p-3 bg-blue-50 dark:bg-blue-900/20 rounded-lg border border-blue-100 dark:border-blue-800/30">
-                  <p className="text-xs text-blue-700 dark:text-blue-300 font-medium text-center">
-                    Use essas informações para ajustar seu planejamento, reforçar pontos fracos e manter constância até a prova.
-                  </p>
-                </div>
-              </div>
             </div>
-
-            <div className="p-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/50">
-              <button
-                onClick={() => setShowInfoModal(false)}
-                className="w-full py-3 rounded-xl font-bold text-white bg-primary hover:bg-blue-600 transition-colors shadow-lg shadow-primary/25"
-              >
-                Entendi
-              </button>
+            <div>
+              <h4 className="font-bold text-ink dark:text-[#F5F5F7] mb-1">Período vs. Acumulado</h4>
+              <p className="text-xs">
+                Os filtros (7d, 30d, 90d, Tudo) ajustam a curva de evolução, o total de revisões e a taxa no prazo. Totais de questões e distribuição SRS representam o estado atual acumulado dos temas.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-bold text-ink dark:text-[#F5F5F7] mb-1">Mapa de Constância (12 semanas)</h4>
+              <p className="text-xs">
+                Mostra a frequência diária de revisões concluídas (escala: 0, 1–2, 3–5 e 6+ revisões/dia). A constância semanal usa sua meta sem punição por dias de folga ou plantão.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-bold text-ink dark:text-[#F5F5F7] mb-1">Domínio SRS &amp; Previsão 7 dias</h4>
+              <p className="text-xs">
+                Cada tema entra em exatamente um estágio (Atrasados, Aprendizado, Consolidados ou Dominados). A previsão de carga soma o que vence nos próximos 7 dias e destaca o volume acumulado atrasado.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-bold text-ink dark:text-[#F5F5F7] mb-1">Temas de Foco</h4>
+              <p className="text-xs">
+                Ordenados de forma determinística por atraso, dificuldade, acerto abaixo da média e volume. Clique em qualquer card para abrir o tema e revisar.
+              </p>
             </div>
           </div>
-        </div>
-      )}
 
+          <button
+            type="button"
+            onClick={() => setShowInfoModal(false)}
+            className="w-full py-3 rounded-xl font-display font-bold text-white bg-primary hover:bg-primary-dark transition-colors shadow-glow-primary"
+          >
+            Entendi
+          </button>
+        </div>
+      </ModalBase>
     </PageLayout>
   );
 };

@@ -1,54 +1,51 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { supabase } from '../supabase';
 import { OnboardingStepLayout } from '../components/OnboardingStepLayout';
 import { useUser } from '../contexts/UserContext';
 import { View } from '../types';
+import { useToast } from '../components/Toast';
+import {
+    ALL_EXAMS,
+    loadExamStrategy,
+    resolveExamCalendar,
+    saveExamStrategy,
+    type ExamId,
+} from '../lib/examIntelligence';
 
 interface OnboardingProps {
     onNavigate: (view: View) => void;
 }
 
+const formatBRDate = (iso: string): string => {
+    return new Date(`${iso}T00:00:00`).toLocaleDateString('pt-BR');
+};
+
 const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
-    const { refreshProfile, profile } = useUser();
+    const { refreshProfile, profile, session } = useUser();
+    const { showToast } = useToast();
     const [step, setStep] = useState(0);
 
     const [loading, setLoading] = useState(false);
     const [hasError, setHasError] = useState(false);
-    // ...
-    // Note: skipping unchanged state declarations for brevity in replacement if possible, 
-    // but replace_file_content requires exact context or block. 
-    // Since I need to change imports and the handleFinish, I will do big chunks or separate calls.
-    // Let's do imports first manually? No, I can do the import with the first chunk.
-
-    // ... (Wait, I need to match exact lines)
-    // I will use a larger chunk to cover the import and the component start.
     const [dataLoaded, setDataLoaded] = useState(false);
 
-    // Form Data
-    const [examDate, setExamDate] = useState(new Date().toISOString().split('T')[0]);
-    const [calendarDate, setCalendarDate] = useState(new Date()); // For navigation
+    // Provas-alvo (define automaticamente a data da prova mais próxima via calendário oficial)
+    const [selectedExams, setSelectedExams] = useState<ExamId[]>(() => {
+        const stored = loadExamStrategy().selectedExams;
+        return stored.length > 0 ? stored : [...ALL_EXAMS];
+    });
+    const resolvedCalendar = useMemo(() => resolveExamCalendar(selectedExams), [selectedExams]);
+    const fullCalendar = useMemo(() => resolveExamCalendar(ALL_EXAMS), []);
+    const examDate = resolvedCalendar.primaryExamDate;
+
     const [specialties, setSpecialties] = useState<string[]>(['Clínica Médica', 'Cirurgia Geral', 'Ginecologia / Obstetrícia', 'Pediatria', 'Preventiva']);
     const [studyDays, setStudyDays] = useState('5 dias');
     const [sex, setSex] = useState<'M' | 'F' | null>(null);
+    const [fullName, setFullName] = useState('');
 
-    // Pre-fill data from Profile
+    // Pre-fill data from Profile / Auth metadata
     React.useEffect(() => {
         if (profile && !dataLoaded) {
-            console.log('[onboarding] pre-filling data from profile');
-
-            if (profile.data_prova) {
-                console.log("Preselect data_prova:", profile.data_prova);
-                setExamDate(profile.data_prova);
-
-                // Adjust calendar view to match exam date
-                const [y, m, d] = profile.data_prova.split('-').map(Number);
-                // Create date object (month is 0-indexed)
-                if (y && m) {
-                    // Set to the 1st of that month to avoid overflow issues (e.g. Feb 30)
-                    setCalendarDate(new Date(y, m - 1, 1));
-                }
-            }
-
             if (profile.especialidades && profile.especialidades.length > 0) {
                 setSpecialties(profile.especialidades);
             }
@@ -61,13 +58,31 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
                 setSex(profile.sexo as 'M' | 'F');
             }
 
+            const existingName =
+                profile.nome ||
+                session?.user?.user_metadata?.full_name ||
+                session?.user?.user_metadata?.name ||
+                '';
+            if (existingName) {
+                setFullName(existingName);
+            }
+
             setDataLoaded(true);
         }
-    }, [profile, dataLoaded]);
+    }, [profile, session, dataLoaded]);
 
-
-    // Let's use 'specialties' as the ordered list itself.
-    const [fullName, setFullName] = useState('');
+    const toggleExam = (examId: ExamId) => {
+        setSelectedExams((prev) => {
+            if (prev.includes(examId)) {
+                if (prev.length === 1) {
+                    showToast('Mantenha pelo menos 1 prova selecionada.', 'warning');
+                    return prev;
+                }
+                return prev.filter((id) => id !== examId);
+            }
+            return [...prev, examId];
+        });
+    };
 
 
     // Custom Specialty State
@@ -180,14 +195,20 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
             }
             // --- PROFILE UPDATE END ---
 
-            const { data: savedData, error: upsertError } = await withTimeout(Promise.resolve(supabase
+            const safeName =
+                fullName.trim() ||
+                profile?.nome ||
+                session?.user?.user_metadata?.full_name ||
+                '';
+
+            const { error: upsertError } = await withTimeout(Promise.resolve(supabase
                 .from('user_preferences')
                 .upsert({
                     user_id: user.id,
-                    data_prova: examDate,
+                    data_prova: resolvedCalendar.primaryExamDate,
                     dias_disponiveis_semana: days,
                     especialidades: specialties,
-                    nome: fullName,
+                    nome: safeName,
                     sexo: sex || 'M',
                     onboarding_completed: true,
                     updated_at: new Date().toISOString()
@@ -196,13 +217,13 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
                 .single()
             ));
 
-            console.log('[onboarding] Supabase Response:', { upsertError, savedData });
-
             if (upsertError) {
-                console.error('[onboarding] Supabase Upsert Error:', upsertError);
-                alert(`Erro ao salvar preferências: ${upsertError.message} `);
                 throw upsertError;
             }
+
+            // Sincroniza provas selecionadas na estratégia local (Rota 90%)
+            const currentStrategy = loadExamStrategy();
+            saveExamStrategy({ ...currentStrategy, selectedExams });
 
             // B) Verification Fetch regarding the previous logs
             // ... (keeping verification fetch if desired for debug, but the upsert .select() already returns valid data)
@@ -255,16 +276,8 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
 
             success = true;
         } catch (error: any) {
-            console.error('[onboarding] Error saving onboarding data:', error);
             setHasError(true);
-
-            let msg = 'Não foi possível salvar suas preferências.';
-            if (error?.message) {
-                msg += ` Motivo: ${error.message} `;
-            } else {
-                msg += ' Tente novamente.';
-            }
-            alert(msg);
+            showToast(error?.message || 'Não foi possível salvar suas preferências. Tente novamente.', 'error');
         } finally {
             console.log('[onboarding] cleanup loading state');
             setLoading(false);
@@ -283,15 +296,17 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
     const renderWelcomeStep = () => (
         <div className="animate-fade-in flex flex-col items-center justify-center px-8 py-20 text-center min-h-[60vh]">
             <div className="mb-10 relative">
-                <div className="absolute inset-0 bg-primary/20 blur-3xl rounded-full scale-150"></div>
-                <img
-                    src="/logo.svg"
-                    className="relative h-12 lg:h-20 w-auto shadow-2xl animate-float object-contain"
-                    alt="MedStudium Logo"
-                />
+                <div className="absolute inset-0 bg-primary/20 blur-3xl rounded-full scale-150" aria-hidden="true"></div>
+                <span className="relative inline-flex items-center px-5 py-3 rounded-2xl bg-[#1C1D21] dark:bg-transparent dark:px-0 dark:py-0 shadow-2xl">
+                    <img
+                        src="/logo.svg"
+                        className="h-12 lg:h-20 w-auto object-contain"
+                        alt="MedStudium Logo"
+                    />
+                </span>
             </div>
-            <h1 className="text-4xl lg:text-5xl font-black text-slate-900 dark:text-white tracking-tight mb-4">
-                Bem-vindo ao <span className="text-primary">MedStudium</span>
+            <h1 className="font-display text-4xl lg:text-5xl font-black text-ink dark:text-[#F5F5F7] tracking-[-0.02em] mb-4">
+                Bem-vindo ao <span className="brand-gradient-text">MedStudium</span>
             </h1>
             <p className="text-lg lg:text-xl text-slate-600 dark:text-slate-400 font-medium max-w-sm leading-relaxed">
                 Sua jornada para a residência médica começa agora. Vamos personalizar seu plano de estudos?
@@ -309,104 +324,100 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
         );
     };
 
-    // Step 1: Date
+    // Step 1: Provas-Alvo com Datas Oficiais Automáticas
     const renderStep1 = () => (
-        <div className="animate-fade-in px-6 py-10 max-w-md lg:max-w-7xl mx-auto w-full">
-            <div className="lg:grid lg:grid-cols-2 lg:gap-12 lg:items-start">
-                <div>
-                    <div className="px-2 mb-8">
-                        <h1 className="text-slate-900 dark:text-white text-3xl lg:text-4xl font-extrabold leading-tight tracking-tight mb-4">Quando será sua prova?</h1>
-                        <p className="text-slate-600 dark:text-slate-400 text-base lg:text-lg font-medium">Essa data define o ritmo das suas revisões inteligentes.</p>
-                    </div>
+        <div className="animate-fade-in px-6 py-8 sm:py-10 max-w-md lg:max-w-5xl mx-auto w-full space-y-6">
+            <div className="px-1">
+                <h1 className="font-display text-ink dark:text-[#F5F5F7] text-3xl lg:text-4xl font-extrabold leading-tight tracking-tight mb-3">
+                    Quais provas você vai prestar?
+                </h1>
+                <p className="text-ink-secondary dark:text-text-secondary text-base font-medium">
+                    As datas são definidas automaticamente com base nos editais oficiais e no padrão histórico de cada banca.
+                </p>
+            </div>
 
-                    <div className="hidden lg:flex items-start gap-4 p-6 rounded-2xl bg-primary/5 border border-primary/20">
-                        <div className="size-12 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
-                            <span className="material-symbols-outlined text-primary text-2xl">info</span>
-                        </div>
-                        <div>
-                            <h4 className="text-slate-900 dark:text-white font-bold text-base">
-                                {(() => {
-                                    const today = new Date();
-                                    today.setHours(0, 0, 0, 0);
-                                    const exam = new Date(examDate);
-                                    exam.setHours(0, 0, 0, 0);
-                                    const diffTime = exam.getTime() - today.getTime();
-                                    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-                                    return diffDays > 0 ? `Faltam ${diffDays} dias` : diffDays === 0 ? 'A prova é hoje!' : 'Data passada';
-                                })()}
-                            </h4>
-                            <p className="text-slate-600 dark:text-slate-400 text-sm mt-1 leading-relaxed">
-                                Com base na data selecionada ({new Date(examDate).toLocaleDateString('pt-BR')}), ajustaremos seu cronograma para cobrir todo o conteúdo.
-                            </p>
-                        </div>
-                    </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4" role="group" aria-label="Selecionar provas-alvo">
+                {fullCalendar.exams.map((entry) => {
+                    const isSelected = selectedExams.includes(entry.examId);
+                    const isProjected = entry.status === 'projected';
+                    return (
+                        <button
+                            key={entry.examId}
+                            type="button"
+                            aria-pressed={isSelected}
+                            onClick={() => toggleExam(entry.examId)}
+                            className={`text-left p-5 rounded-2xl border-2 transition-all flex flex-col gap-3 ${
+                                isSelected
+                                    ? 'border-primary bg-[#FFF1F2]/70 dark:bg-[#300809]/60 shadow-card-dark'
+                                    : 'border-border-light dark:border-border-dark bg-surface-light dark:bg-card-dark hover:border-border-dark-strong'
+                            }`}
+                        >
+                            <div className="flex items-start justify-between gap-2 w-full">
+                                <div>
+                                    <h2 className="font-display text-xl font-extrabold text-ink dark:text-[#F5F5F7]">
+                                        {entry.examId}
+                                    </h2>
+                                    <p className="text-xs text-ink-secondary dark:text-text-muted-dark font-medium">
+                                        {entry.organizer}
+                                    </p>
+                                </div>
+                                <span
+                                    className={`material-symbols-outlined text-2xl shrink-0 ${
+                                        isSelected ? 'text-primary-dark dark:text-primary-light filled' : 'text-ink-secondary/40'
+                                    }`}
+                                    aria-hidden="true"
+                                >
+                                    {isSelected ? 'check_circle' : 'radio_button_unchecked'}
+                                </span>
+                            </div>
+
+                            <div className="space-y-2 pt-2 border-t border-border-light/70 dark:border-border-dark w-full text-xs">
+                                <div>
+                                    <span className="text-ink-secondary dark:text-text-muted-dark block">
+                                        Última oficial ({entry.lastOfficialEdital})
+                                    </span>
+                                    <strong className="text-ink dark:text-[#F5F5F7] tabular-nums">
+                                        {formatBRDate(entry.lastOfficialDate)}
+                                    </strong>
+                                </div>
+
+                                <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1">
+                                    <div>
+                                        <span className="text-ink-secondary dark:text-text-muted-dark block">
+                                            Data aplicada no cronograma
+                                        </span>
+                                        <strong className="font-display text-sm font-extrabold text-primary-dark dark:text-primary-light tabular-nums">
+                                            {formatBRDate(entry.effectiveDate)}
+                                        </strong>
+                                    </div>
+                                    <span
+                                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                                            isProjected
+                                                ? 'bg-[#FFFBEB] dark:bg-[#2D2008] text-[#B45309] dark:text-[#FBBF24]'
+                                                : 'bg-[#ECFDF5] dark:bg-[#0B2922] text-[#047857] dark:text-[#34D399]'
+                                        }`}
+                                    >
+                                        {isProjected ? 'Previsão base edital 2026' : 'Oficial'}
+                                    </span>
+                                </div>
+                            </div>
+                        </button>
+                    );
+                })}
+            </div>
+
+            {/* Resumo automático */}
+            <div className="flex items-start gap-4 p-5 rounded-2xl bg-gradient-to-br from-[#1C1D21] via-[#2A0A0E] to-[#300809] border border-primary/30 text-[#F5F5F7] shadow-card-dark">
+                <div className="size-11 rounded-xl bg-primary/25 flex items-center justify-center shrink-0">
+                    <span className="material-symbols-outlined text-[#FF5C6C] text-2xl" aria-hidden="true">event_available</span>
                 </div>
-
-                <div className="space-y-6">
-                    <div className="bg-white dark:bg-surface-dark rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm lg:shadow-md">
-                        <div className="flex items-center justify-between p-4 border-b border-slate-100 dark:border-slate-800">
-                            <button onClick={() => setCalendarDate(new Date(calendarDate.setMonth(calendarDate.getMonth() - 1)))} className="size-10 flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 transition-colors">
-                                <span className="material-symbols-outlined">chevron_left</span>
-                            </button>
-                            <div className="text-center">
-                                <h3 className="text-slate-900 dark:text-white font-bold text-lg capitalize">{calendarDate.toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' })}</h3>
-                            </div>
-                            <button onClick={() => setCalendarDate(new Date(calendarDate.setMonth(calendarDate.getMonth() + 1)))} className="size-10 flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 transition-colors">
-                                <span className="material-symbols-outlined">chevron_right</span>
-                            </button>
-                        </div>
-                        <div className="p-4">
-                            <div className="grid grid-cols-7 mb-2">
-                                {['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'].map(day => (
-                                    <span key={day} className="text-center text-[11px] font-bold text-slate-400 uppercase py-2">{day}</span>
-                                ))}
-                            </div>
-                            <div className="grid grid-cols-7 gap-y-1">
-                                {Array.from({ length: new Date(calendarDate.getFullYear(), calendarDate.getMonth(), 1).getDay() }).map((_, i) => (
-                                    <div key={`empty-${i}`} className="aspect-square"></div>
-                                ))}
-                                {Array.from({ length: new Date(calendarDate.getFullYear(), calendarDate.getMonth() + 1, 0).getDate() }).map((_, i) => {
-                                    const day = i + 1;
-                                    const dateStr = new Date(calendarDate.getFullYear(), calendarDate.getMonth(), day).toISOString().split('T')[0];
-                                    const isSelected = examDate === dateStr;
-                                    return (
-                                        <button
-                                            key={day}
-                                            onClick={() => setExamDate(dateStr)}
-                                            className={`aspect-square flex items-center justify-center text-sm font-medium rounded-xl ${isSelected
-                                                ? 'font-bold bg-primary text-white shadow-lg shadow-primary/30 ring-4 ring-primary/20'
-                                                : 'text-slate-900 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                                }`}
-                                        >
-                                            {day}
-                                        </button>
-                                    );
-                                })}
-                            </div>
-                        </div>
-                    </div>
-
-                    <div className="lg:hidden mt-8 flex items-start gap-4 p-4 rounded-2xl bg-primary/5 border border-primary/20">
-                        <div className="size-10 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
-                            <span className="material-symbols-outlined text-primary">info</span>
-                        </div>
-                        <div>
-                            <h4 className="text-slate-900 dark:text-white font-bold text-sm">
-                                {(() => {
-                                    const today = new Date();
-                                    today.setHours(0, 0, 0, 0);
-                                    const exam = new Date(examDate);
-                                    exam.setHours(0, 0, 0, 0);
-                                    const diffTime = exam.getTime() - today.getTime();
-                                    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-                                    return diffDays > 0 ? `Faltam ${diffDays} dias` : diffDays === 0 ? 'A prova é hoje!' : 'Data passada';
-                                })()}
-                            </h4>
-                            <p className="text-slate-600 dark:text-slate-400 text-xs mt-0.5 leading-relaxed">
-                                Com base na data selecionada ({new Date(examDate).toLocaleDateString('pt-BR')}), ajustaremos seu cronograma para cobrir todo o conteúdo.
-                            </p>
-                        </div>
-                    </div>
+                <div className="space-y-1">
+                    <h4 className="font-display font-bold text-sm sm:text-base tabular-nums">
+                        Data-alvo definida automaticamente: {formatBRDate(resolvedCalendar.primaryExamDate)} ({resolvedCalendar.primaryExam.examId} — faltam {resolvedCalendar.primaryExam.daysRemaining} dias)
+                    </h4>
+                    <p className="text-[#B4B6C0] text-xs leading-relaxed">
+                        Calculada a partir da prova mais próxima entre as bancas selecionadas. {resolvedCalendar.primaryExam.patternNote}.
+                    </p>
                 </div>
             </div>
         </div>
@@ -454,7 +465,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
                                 <h3 className="font-bold text-slate-900 dark:text-white truncate text-sm lg:text-base">{item.label}</h3>
                             </div>
                             {isSelected ? (
-                                <span className="material-symbols-outlined text-primary shrink-0" style={{ fontVariationSettings: "'FILL' 1" }}>check_circle</span>
+                                <span className="material-symbols-outlined text-primary-dark dark:text-primary-light shrink-0" style={{ fontVariationSettings: "'FILL' 1" }}>check_circle</span>
                             ) : (
                                 <div className="size-6 border-2 border-slate-200 dark:border-slate-700 rounded-full shrink-0"></div>
                             )}
@@ -477,7 +488,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
                         }}
                         className="flex items-center gap-4 p-4 rounded-2xl border-2 border-primary bg-white dark:bg-slate-900/50 transition-all"
                     >
-                        <div className="size-12 rounded-xl bg-primary/10 flex items-center justify-center text-primary">
+                        <div className="size-12 rounded-xl bg-primary/10 dark:bg-primary-light/10 flex items-center justify-center text-primary-dark dark:text-primary-light">
                             <span className="material-symbols-outlined text-2xl">edit</span>
                         </div>
                         <input
@@ -504,11 +515,11 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
                         onClick={() => setIsAddingSpecialty(true)}
                         className="flex items-center gap-4 p-4 rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-primary hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-all text-left group"
                     >
-                        <div className="size-12 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500 dark:text-slate-400 group-hover:text-primary transition-colors">
+                        <div className="size-12 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500 dark:text-slate-400 group-hover:text-primary-dark dark:group-hover:text-primary-light transition-colors">
                             <span className="material-symbols-outlined text-2xl">add</span>
                         </div>
                         <div className="flex-1">
-                            <h3 className="font-bold text-slate-500 dark:text-slate-400 group-hover:text-primary transition-colors text-sm lg:text-base">Outra</h3>
+                            <h3 className="font-bold text-slate-500 dark:text-slate-400 group-hover:text-primary-dark dark:group-hover:text-primary-light transition-colors text-sm lg:text-base">Outra</h3>
                         </div>
                     </button>
                 )}
@@ -545,8 +556,8 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
                         >
                             <div className="flex items-center gap-4">
                                 <div className={`w-14 h-14 flex items-center justify-center rounded-xl transition-colors shrink-0 ${isSelected
-                                    ? 'bg-primary/10 text-primary'
-                                    : 'bg-slate-100 dark:bg-slate-800 group-hover:bg-primary/10 group-hover:text-primary'
+                                    ? 'bg-primary/10 dark:bg-primary-light/10 text-primary-dark dark:text-primary-light'
+                                    : 'bg-slate-100 dark:bg-slate-800 group-hover:bg-primary/10 dark:group-hover:bg-primary-light/10 group-hover:text-primary-dark dark:group-hover:text-primary-light'
                                     }`}>
                                     <span className="text-2xl font-extrabold">{item.num}</span>
                                 </div>
@@ -595,7 +606,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
                     <button
                         onClick={() => setSex('M')}
                         className={`flex-1 p-4 rounded-xl border-2 transition-all flex items-center justify-center gap-2 ${sex === 'M'
-                            ? 'border-primary bg-primary/10 text-primary'
+                            ? 'border-primary bg-primary/10 dark:bg-primary-light/10 text-primary-dark dark:text-primary-light'
                             : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 text-slate-500 dark:text-slate-400 hover:border-primary/50'
                             }`}
                     >
@@ -605,7 +616,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
                     <button
                         onClick={() => setSex('F')}
                         className={`flex-1 p-4 rounded-xl border-2 transition-all flex items-center justify-center gap-2 ${sex === 'F'
-                            ? 'border-primary bg-primary/10 text-primary'
+                            ? 'border-primary bg-primary/10 dark:bg-primary-light/10 text-primary-dark dark:text-primary-light'
                             : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 text-slate-500 dark:text-slate-400 hover:border-primary/50'
                             }`}
                     >
@@ -761,8 +772,8 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
                             Próximo
                             <span className="material-symbols-outlined text-xl">arrow_forward</span>
                         </button>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-500 text-center mt-4">
-                            Você pode alterar esta data a qualquer momento nas configurações.
+                        <p className="text-[11px] text-ink-secondary dark:text-text-muted-dark text-center mt-4">
+                            Você pode alterar suas provas-alvo a qualquer momento em Configurações ou na Rota 90%.
                         </p>
                     </div>
                 </footer>

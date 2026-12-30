@@ -1,9 +1,8 @@
-
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Routes, Route, useNavigate, useLocation, Navigate, useParams } from 'react-router-dom';
 import { NetworkProvider } from './contexts/NetworkContext';
 import { UserProvider, useUser } from './contexts/UserContext';
-import { View, Theme } from './types';
+import { View } from './types';
 import Premium from './views/Premium';
 import Dashboard from './views/Dashboard';
 import ReviewList from './views/ReviewList';
@@ -14,62 +13,117 @@ import Settings from './views/Settings';
 import FocusMode from './views/FocusMode';
 import AddTheme from './views/AddTheme';
 import ThemeDetails from './views/ThemeDetails';
-import { Session } from '@supabase/supabase-js';
 import Auth from './views/Auth';
 import Onboarding from './views/Onboarding';
 import ManageSubscription from './views/ManageSubscription';
 import LandingPage from './views/LandingPage';
+import LegalPage from './views/LegalPage';
 import { FreePlanBanner } from './components/FreePlanBanner';
 import { LifetimeSuccessModal } from './components/LifetimeSuccessModal';
 import { HistoryModal } from './components/HistoryModal';
+import { ToastProvider, useToast } from './components/Toast';
 import { supabase } from './supabase';
 import { PlanProvider, usePlan } from './lib/planContext';
+import { AppShellProvider } from './contexts/AppShellContext';
 
+const DARK_MODE_KEY = 'medstudium_dark_mode';
 
 // --- WRAPPERS FOR PARAMS ---
-const ThemeDetailsWrapper: React.FC<{ onNavigate: any, onHistory: any }> = (props) => {
+const ThemeDetailsWrapper: React.FC<{
+  onNavigate: (view: View, themeId?: string) => void;
+  onHistory: () => void;
+}> = (props) => {
   const { id } = useParams();
-  if (!id) return <Navigate to="/plano" />;
+  if (!id) return <Navigate to="/plano" replace />;
   return <ThemeDetails themeId={id} {...props} />;
 };
 
-const FocusModeWrapper: React.FC<{ onNavigate: any }> = (props) => {
-  const { id } = useParams();
-  // Optional themeId for FocusMode? If required, handle redirect.
-  return <FocusMode themeId={id || null} {...props} />;
+const FocusModeWrapper: React.FC<{
+  onNavigate: (view: View, themeId?: string) => void;
+  onExit: () => void;
+}> = (props) => {
+  return <FocusMode {...props} />;
 };
 
 // --- AUTH GUARD ---
 const RequireAuth: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { session, loading, profile } = useUser();
+  const { session, loading, profile, profileError, refreshProfile } = useUser();
   const location = useLocation();
+  const [timedOut, setTimedOut] = useState(false);
 
-  if (loading) return (
-    <div className="flex min-h-screen items-center justify-center bg-background-light dark:bg-background-dark">
-      <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary"></div>
-    </div>
-  );
+  useEffect(() => {
+    if (profile || !session || loading) {
+      setTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setTimedOut(true), 8000);
+    return () => window.clearTimeout(timer);
+  }, [profile, session, loading]);
+
+  if (loading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background-light dark:bg-background-dark">
+        <div className="flex flex-col items-center gap-3">
+          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary" />
+          <p className="text-sm text-slate-500 dark:text-slate-400 font-medium">Carregando...</p>
+        </div>
+      </div>
+    );
+  }
 
   if (!session) {
     return <Navigate to="/entrar" state={{ from: location }} replace />;
   }
 
-  // CRITICAL: Wait for profile to load before checking onboarding status
-  // This prevents race conditions where session exists but profile is still fetching
   if (!profile) {
+    if (profileError || timedOut) {
+      return (
+        <div className="flex min-h-screen items-center justify-center p-6 bg-background-light dark:bg-background-dark">
+          <div className="max-w-sm w-full bg-white dark:bg-surface-dark border border-slate-200 dark:border-slate-800 rounded-2xl p-6 text-center shadow-lg">
+            <span className="material-symbols-outlined text-4xl text-amber-500 mb-3" aria-hidden="true">
+              cloud_off
+            </span>
+            <h1 className="text-lg font-bold text-slate-900 dark:text-white mb-2">
+              Não foi possível carregar seu perfil
+            </h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400 mb-5">
+              {profileError || 'A conexão demorou mais que o esperado. Tente novamente.'}
+            </p>
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setTimedOut(false);
+                  refreshProfile();
+                }}
+                className="w-full py-2.5 rounded-xl bg-primary hover:bg-primary-dark text-white font-bold text-sm transition-colors"
+              >
+                Tentar novamente
+              </button>
+              <button
+                type="button"
+                onClick={() => supabase.auth.signOut()}
+                className="w-full py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-sm transition-colors"
+              >
+                Sair da conta
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="flex min-h-screen items-center justify-center bg-background-light dark:bg-background-dark">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary"></div>
+        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary" />
       </div>
     );
   }
 
-  // Force Onboarding for new users
   if (!profile.onboarding_completed && location.pathname !== '/boas-vindas') {
     return <Navigate to="/boas-vindas" replace />;
   }
 
-  // Prevent authenticated users from accessing onboarding if already completed
   if (profile.onboarding_completed && location.pathname === '/boas-vindas') {
     return <Navigate to="/inicio" replace />;
   }
@@ -79,204 +133,198 @@ const RequireAuth: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 
 const AppContent: React.FC = () => {
   const navigate = useNavigate();
-  const location = useLocation();
+  const { showToast } = useToast();
 
-  const [isDarkMode, setIsDarkMode] = useState(true);
-  // Removed local session state, rely on UserContext except for initialization if needed.
-  // Actually, keeping minimal sync state for effects is okay, but context is better.
-  const { profile, loading: userLoading, refreshUserData, session } = useUser();
-  const { hasAppAccess, isPremium: contextIsPremium, isTrial, loading: planLoading } = usePlan();
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(DARK_MODE_KEY);
+      if (saved === 'true' || saved === 'false') return saved === 'true';
+    } catch {
+      // ignora erro de acesso ao localStorage
+    }
+    return true;
+  });
+
+  const { loading: userLoading, refreshUserData, session } = useUser();
+  const { loading: planLoading } = usePlan();
 
   const [loadingAuth, setLoadingAuth] = useState<boolean>(true);
-  const [loadingPreferences, setLoadingPreferences] = useState<boolean>(false);
-  const [appError, setAppError] = useState<string | null>(null);
   const [showLifetimeModal, setShowLifetimeModal] = useState(false);
   const [successPlanType, setSuccessPlanType] = useState<'monthly' | 'lifetime' | 'free'>('lifetime');
   const [showHistory, setShowHistory] = useState(false);
 
-  // --- INITIALIZATION ---
+  // Timeout global de segurança para inicialização
   useEffect(() => {
-    // Global Init Timeout
-    const timeout = setTimeout(() => {
-      if (loadingAuth || loadingPreferences) {
-        setLoadingAuth(false);
-        setLoadingPreferences(false);
-        // Only show error if strictly stuck
-      }
-    }, 10000);
-    return () => clearTimeout(timeout);
-  }, [loadingAuth, loadingPreferences]);
+    if (!loadingAuth) return;
+    const timeout = window.setTimeout(() => setLoadingAuth(false), 10000);
+    return () => window.clearTimeout(timeout);
+  }, [loadingAuth]);
 
   useEffect(() => {
-    // Session Init
     supabase.auth.getSession().then(() => setLoadingAuth(false));
     const { data: { subscription } } = supabase.auth.onAuthStateChange(() => setLoadingAuth(false));
     return () => subscription.unsubscribe();
   }, []);
 
-  // --- DARK MODE ---
+  // Persistir preferência de tema
   useEffect(() => {
     if (isDarkMode) document.documentElement.classList.add('dark');
     else document.documentElement.classList.remove('dark');
+    try {
+      window.localStorage.setItem(DARK_MODE_KEY, String(isDarkMode));
+    } catch {
+      // ignora erro de escrita no localStorage
+    }
   }, [isDarkMode]);
 
-  // --- BILLING REDIRECTS ---
+  // Billing redirects sem alert() nativo
   useEffect(() => {
     const path = window.location.pathname;
-    // ... (Keep existing billing logic, but assume 'path' read is fine)
-    // Same implementation as before, simplified for this context:
     if (path === '/billing/success') {
-      navigate('/', { replace: true });
-      // ... (async polling logic - keep as is or assume it runs)
+      navigate('/inicio', { replace: true });
       const handleBillingSuccess = async () => {
-        // ... (Same polling logic as original file)
         try {
           await supabase.auth.refreshSession();
-          let attempts = 0;
-          while (attempts < 5) {
-            const { data: { user } } = await supabase.auth.getUser();
-            if (!user) break;
-            const { data: check } = await supabase.from('profiles').select('plan').eq('id', user.id).maybeSingle();
-            if (check && ['monthly', 'lifetime'].includes(check.plan)) break;
-            await new Promise(r => setTimeout(r, 2000));
-            attempts++;
-          }
-
-          // Sync subscription loop
           let syncAttempts = 0;
           while (syncAttempts < 10) {
-            await supabase.auth.refreshSession();
             await refreshUserData();
             const { data: { user } } = await supabase.auth.getUser();
             if (user) {
-              const { data: p } = await supabase.from('profiles').select('plan, is_premium').eq('id', user.id).single();
+              const { data: p } = await supabase
+                .from('profiles')
+                .select('plan, is_premium')
+                .eq('id', user.id)
+                .maybeSingle();
               if (p && (p.plan === 'monthly' || p.plan === 'lifetime' || p.is_premium)) {
-                setSuccessPlanType((p.plan as any) || 'monthly');
+                setSuccessPlanType((p.plan as 'monthly' | 'lifetime' | 'free') || 'monthly');
                 setShowLifetimeModal(true);
                 return;
               }
             }
             syncAttempts++;
-            await new Promise(r => setTimeout(r, 2000));
+            await new Promise((r) => window.setTimeout(r, 2000));
           }
-          alert('Pagamento processado. Aguarde a atualização.');
-          navigate('/');
-        } catch (e) {
-          console.error(e);
-          alert('Erro ao processar pagamento.');
-          navigate('/');
+          showToast('Pagamento recebido! A atualização do plano pode levar alguns instantes.', 'info', 6000);
+        } catch {
+          showToast('Não foi possível confirmar o pagamento agora. Tente sincronizar em Configurações.', 'error', 6000);
         }
       };
       handleBillingSuccess();
     } else if (path === '/billing/cancel') {
-      navigate('/', { replace: true });
-      alert('Pagamento cancelado.');
+      navigate('/inicio', { replace: true });
+      showToast('Pagamento cancelado. Nenhuma cobrança foi realizada.', 'info', 5000);
     }
-  }, [navigate, refreshUserData]);
+  }, [navigate, refreshUserData, showToast]);
 
-  // --- NAVIGATION ADAPTER ---
-  // --- NAVIGATION ADAPTER ---
-  const navigateTo = (view: View, themeId?: string) => {
-    switch (view) {
-      case View.LOGIN: navigate('/entrar'); break;
-      case View.SIGNUP: navigate('/cadastro'); break;
-      case View.DASHBOARD: navigate('/inicio'); break;
-      case View.REVIEWS: navigate('/revisoes'); break;
-      case View.PLAN: navigate('/plano'); break;
-      case View.ANALYTICS: navigate('/desempenho'); break;
-      case View.ACHIEVEMENTS: navigate('/conquistas'); break;
-      case View.SETTINGS: navigate('/configuracoes'); break;
-      case View.MANAGE_SUBSCRIPTION: navigate('/assinatura'); break;
-      case View.ADD_THEME: navigate('/novo-tema'); break;
-      case View.THEME_DETAILS: themeId ? navigate(`/tema/${themeId}`) : navigate('/plano'); break;
-      case View.ONBOARDING: navigate('/boas-vindas'); break;
-      case View.PREMIUM: navigate('/premium'); break;
-      case View.LANDING: navigate('/'); break;
-      case View.FOCUS: themeId ? navigate(`/foco/${themeId}`) : navigate('/foco'); break; // Handle optional ID
-      default: navigate('/inicio');
-    }
-  };
+  const navigateTo = useCallback(
+    (view: View, themeId?: string) => {
+      switch (view) {
+        case View.LOGIN: navigate('/entrar'); break;
+        case View.SIGNUP: navigate('/cadastro'); break;
+        case View.DASHBOARD: navigate('/inicio'); break;
+        case View.REVIEWS: navigate('/revisoes'); break;
+        case View.PLAN: navigate('/plano'); break;
+        case View.ANALYTICS: navigate('/desempenho'); break;
+        case View.ACHIEVEMENTS: navigate('/conquistas'); break;
+        case View.SETTINGS: navigate('/configuracoes'); break;
+        case View.MANAGE_SUBSCRIPTION: navigate('/assinatura'); break;
+        case View.ADD_THEME: navigate('/novo-tema'); break;
+        case View.THEME_DETAILS: themeId ? navigate(`/tema/${themeId}`) : navigate('/plano'); break;
+        case View.ONBOARDING: navigate('/boas-vindas'); break;
+        case View.PREMIUM: navigate('/premium'); break;
+        case View.LANDING: navigate('/'); break;
+        case View.FOCUS: themeId ? navigate(`/foco/${themeId}`) : navigate('/foco'); break;
+        default: navigate('/inicio');
+      }
+    },
+    [navigate]
+  );
 
-  const handleGoBack = () => navigate(-1);
-
-  // --- RENDER CONTENT ---
+  const handleGoBack = useCallback(() => {
+    if (window.history.length > 1) navigate(-1);
+    else navigate('/inicio');
+  }, [navigate]);
 
   if (loadingAuth || userLoading || planLoading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background-light dark:bg-background-dark">
         <div className="flex flex-col items-center gap-4">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary"></div>
-          <p className="text-sm text-slate-500 font-medium">Carregando...</p>
+          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary" />
+          <p className="text-sm text-slate-500 dark:text-slate-400 font-medium">Carregando...</p>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="flex flex-col h-[100dvh] w-full overflow-hidden bg-background-light dark:bg-background-dark pt-safe">
-      <FreePlanBanner onNavigate={navigateTo} />
-      <LifetimeSuccessModal
-        isOpen={showLifetimeModal}
-        planType={successPlanType}
-        onClose={() => {
-          setShowLifetimeModal(false);
-          navigate('/');
-        }}
-      />
+    <AppShellProvider
+      isDarkMode={isDarkMode}
+      toggleTheme={() => setIsDarkMode((d) => !d)}
+      openHistory={() => setShowHistory(true)}
+    >
+      <div className="flex flex-col h-[100dvh] w-full overflow-hidden bg-background-light dark:bg-background-dark pt-safe">
+        <FreePlanBanner onNavigate={navigateTo} />
+        <LifetimeSuccessModal
+          isOpen={showLifetimeModal}
+          planType={successPlanType}
+          onClose={() => {
+            setShowLifetimeModal(false);
+            navigate('/inicio');
+          }}
+        />
 
-      <div className="flex-1 min-h-0">
-        <Routes>
-          {/* Public Routes */}
-          <Route path="/" element={!session ? <LandingPage onNavigate={navigateTo} /> : <Navigate to="/inicio" />} />
-          <Route path="/entrar" element={!session ? <Auth mode={View.LOGIN} onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/cadastro')} onBack={() => navigate('/')} /> : <Navigate to="/inicio" />} />
-          <Route path="/cadastro" element={!session ? <Auth mode={View.SIGNUP} onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/entrar')} onBack={() => navigate('/')} /> : <Navigate to="/inicio" />} />
+        <div className="flex-1 min-h-0">
+          <Routes>
+            {/* Public Routes */}
+            <Route path="/" element={!session ? <LandingPage onNavigate={navigateTo} /> : <Navigate to="/inicio" />} />
+            <Route path="/entrar" element={!session ? <Auth mode={View.LOGIN} onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/cadastro')} onBack={() => navigate('/')} /> : <Navigate to="/inicio" />} />
+            <Route path="/cadastro" element={!session ? <Auth mode={View.SIGNUP} onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/entrar')} onBack={() => navigate('/')} /> : <Navigate to="/inicio" />} />
+            <Route path="/termos" element={<LegalPage doc="termos" />} />
+            <Route path="/privacidade" element={<LegalPage doc="privacidade" />} />
+            <Route path="/reembolso" element={<LegalPage doc="reembolso" />} />
 
-          {/* Protected Routes */}
-          <Route path="/inicio" element={<RequireAuth><Dashboard onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
-          <Route path="/revisoes" element={<RequireAuth><ReviewList onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
-          <Route path="/plano" element={<RequireAuth><Plan onNavigate={navigateTo} onBack={handleGoBack} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
-          <Route path="/desempenho" element={<RequireAuth><Analytics onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
-          <Route path="/conquistas" element={<RequireAuth><Achievements onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
-          <Route path="/configuracoes" element={<RequireAuth><Settings onNavigate={navigateTo} isDarkMode={isDarkMode} onToggleTheme={() => setIsDarkMode(!isDarkMode)} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
-          <Route path="/assinatura" element={<RequireAuth><ManageSubscription onNavigate={navigateTo} /></RequireAuth>} />
-          <Route path="/novo-tema" element={<RequireAuth><AddTheme onNavigate={navigateTo} onBack={handleGoBack} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
-          <Route path="/tema/:id" element={<RequireAuth><ThemeDetailsWrapper onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
+            {/* Protected Routes */}
+            <Route path="/inicio" element={<RequireAuth><Dashboard onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
+            <Route path="/revisoes" element={<RequireAuth><ReviewList onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
+            <Route path="/plano" element={<RequireAuth><Plan onNavigate={navigateTo} onBack={handleGoBack} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
+            <Route path="/desempenho" element={<RequireAuth><Analytics onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
+            <Route path="/simulados" element={<Navigate to="/desempenho?tab=simulados" replace />} />
+            <Route path="/conquistas" element={<RequireAuth><Achievements onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
+            <Route path="/configuracoes" element={<RequireAuth><Settings onNavigate={navigateTo} isDarkMode={isDarkMode} onToggleTheme={() => setIsDarkMode((d) => !d)} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
+            <Route path="/assinatura" element={<RequireAuth><ManageSubscription onNavigate={navigateTo} /></RequireAuth>} />
+            <Route path="/novo-tema" element={<RequireAuth><AddTheme onNavigate={navigateTo} onBack={handleGoBack} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
+            <Route path="/tema/:id" element={<RequireAuth><ThemeDetailsWrapper onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
 
-          {/* Onboarding & Premium Guards */}
-          <Route path="/boas-vindas" element={
-            <RequireAuth>
-              {/* Note: In real logic, redirect if already completed? Use logic from previous App.tsx if desired */}
-              <Onboarding onNavigate={(v) => navigateTo(v)} />
-            </RequireAuth>
-          } />
+            {/* Onboarding & Premium */}
+            <Route path="/boas-vindas" element={<RequireAuth><Onboarding onNavigate={navigateTo} /></RequireAuth>} />
+            <Route path="/premium" element={<RequireAuth><Premium onNavigate={navigateTo} onBack={handleGoBack} /></RequireAuth>} />
 
-          <Route path="/premium" element={<RequireAuth><Premium onNavigate={navigateTo} onBack={handleGoBack} /></RequireAuth>} />
+            {/* Focus Mode */}
+            <Route path="/foco/:id" element={<RequireAuth><FocusModeWrapper onNavigate={navigateTo} onExit={handleGoBack} /></RequireAuth>} />
+            <Route path="/foco" element={<RequireAuth><FocusModeWrapper onNavigate={navigateTo} onExit={handleGoBack} /></RequireAuth>} />
 
-          {/* Focus Mode (Optional ID) */}
-          <Route path="/foco/:id" element={<RequireAuth><FocusModeWrapper onNavigate={navigateTo} /></RequireAuth>} />
-          {/* Fallback for focus without ID if needed */}
-          <Route path="/foco" element={<RequireAuth><FocusModeWrapper onNavigate={navigateTo} /></RequireAuth>} />
+            {/* Catch All */}
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </div>
 
-          {/* Catch All */}
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+        <HistoryModal isOpen={showHistory} onClose={() => setShowHistory(false)} />
       </div>
-
-      <HistoryModal isOpen={showHistory} onClose={() => setShowHistory(false)} />
-    </div>
+    </AppShellProvider>
   );
 };
 
 const App: React.FC = () => {
   return (
-    <NetworkProvider>
-      <UserProvider>
-        <PlanProvider>
-          {/* Note: BrowserRouter is in index.tsx now */}
-          <AppContent />
-        </PlanProvider>
-      </UserProvider>
-    </NetworkProvider>
+    <ToastProvider>
+      <NetworkProvider>
+        <UserProvider>
+          <PlanProvider>
+            <AppContent />
+          </PlanProvider>
+        </UserProvider>
+      </NetworkProvider>
+    </ToastProvider>
   );
 };
 

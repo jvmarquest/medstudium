@@ -1,12 +1,13 @@
-
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Theme, View } from '../types';
 import { Header, Navbar } from '../components/Layout';
 import { PageLayout } from '../components/PageLayout';
 import { supabase } from '../supabase';
 import { useNetwork } from '../contexts/NetworkContext';
 import { useUser } from '../contexts/UserContext';
-
+import { calculateNextReview, previewNextIntervals } from '../lib/srs';
+import { ModalBase } from '../components/ModalBase';
+import { useToast } from '../components/Toast';
 
 interface Props {
   themeId: string | null;
@@ -14,60 +15,21 @@ interface Props {
   onHistory: () => void;
 }
 
-const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate, onHistory }) => {
+const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
   const { isOnline } = useNetwork();
-  const { refreshUserData } = useUser();
+  const { profile, refreshUserData } = useUser();
+  const { showToast } = useToast();
   const [theme, setTheme] = React.useState<Theme | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [isReviewing, setIsReviewing] = React.useState(false);
   const [newQuestions, setNewQuestions] = React.useState('');
   const [newCorrect, setNewCorrect] = React.useState('');
   const [newSelfEvaluation, setNewSelfEvaluation] = React.useState<'confiante' | 'razoavel' | 'revisar' | ''>('');
-  const [reviewHistory, setReviewHistory] = React.useState<any[]>([]); // New State
+  const [reviewHistory, setReviewHistory] = React.useState<any[]>([]);
   const [reviewMode, setReviewMode] = React.useState<'questions' | 'free'>('questions');
   const [confirmDominadoOpen, setConfirmDominadoOpen] = React.useState(false);
-
-  React.useEffect(() => {
-    const fetchThemeDetails = async () => {
-      if (!themeId) {
-        setLoading(false);
-        return;
-      }
-
-      setLoading(true);
-
-      // 1. Fetch Theme Data
-      const { data, error } = await supabase
-        .from('themes')
-        .select('*')
-        .eq('id', themeId)
-        .single();
-
-      if (data) {
-        setTheme({
-          id: data.id,
-          name: data.nome,
-          specialty: data.especialidade,
-          area: data.grande_area,
-          accuracy: data.taxa_acerto,
-          lastReview: data.ultima_revisao || 'N/A',
-          nextReview: data.proxima_revisao,
-          srsLevel: data.srs_level,
-          difficulty: data.dificuldade as 'Fácil' | 'Médio' | 'Difícil',
-          retentionRate: data.taxa_acerto,
-          questionsTotal: data.total_questoes,
-          questionsCorrect: data.acertos,
-          imageUrl: data.image_url
-        });
-
-        // 2. Fetch Review History
-        fetchHistory();
-      }
-      setLoading(false);
-    };
-
-    fetchThemeDetails();
-  }, [themeId]);
+  const [confirmUndoOpen, setConfirmUndoOpen] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
 
   const fetchHistory = async () => {
     const { data: { session } } = await supabase.auth.getSession();
@@ -86,36 +48,99 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate, onHistory }) => {
     }
   };
 
-  const handleLogReview = async () => {
-    try {
-      if (!theme) return;
-      if (reviewMode === 'free' && !newSelfEvaluation) return;
-      if (reviewMode !== 'free' && (!newQuestions || !newCorrect)) return;
-
-      let q = 0;
-      let c = 0;
-      let sessionAccuracy = 0;
-      let sessionDifficulty = 'Difícil';
-
-      if (reviewMode === 'free') {
-        if (newSelfEvaluation === 'confiante') {
-          sessionAccuracy = 100;
-          sessionDifficulty = 'Fácil';
-        } else if (newSelfEvaluation === 'razoavel') {
-          sessionAccuracy = 70;
-          sessionDifficulty = 'Médio';
-        } else {
-          sessionAccuracy = 30;
-          sessionDifficulty = 'Difícil';
-        }
-      } else {
-        q = parseInt(newQuestions) || 0;
-        c = parseInt(newCorrect) || 0;
-        sessionAccuracy = q > 0 ? (c / q) * 100 : 0;
-
-        if (sessionAccuracy >= 80) sessionDifficulty = 'Fácil';
-        else if (sessionAccuracy >= 50) sessionDifficulty = 'Médio';
+  React.useEffect(() => {
+    const fetchThemeDetails = async () => {
+      if (!themeId) {
+        setLoading(false);
+        return;
       }
+
+      setLoading(true);
+      const { data } = await supabase
+        .from('themes')
+        .select('*')
+        .eq('id', themeId)
+        .maybeSingle();
+
+      if (data) {
+        setTheme({
+          id: data.id,
+          name: data.nome,
+          specialty: data.especialidade,
+          area: data.grande_area,
+          accuracy: data.taxa_acerto,
+          lastReview: data.ultima_revisao || 'N/A',
+          nextReview: data.proxima_revisao,
+          srsLevel: data.srs_level,
+          difficulty: data.dificuldade as 'Fácil' | 'Médio' | 'Difícil',
+          retentionRate: data.taxa_acerto,
+          questionsTotal: data.total_questoes,
+          questionsCorrect: data.acertos,
+          imageUrl: data.image_url,
+          studyMode: data.study_mode,
+          selfEvaluation: data.self_evaluation,
+        });
+        await fetchHistory();
+      }
+      setLoading(false);
+    };
+
+    fetchThemeDetails();
+  }, [themeId]);
+
+  const intervalPreviews = useMemo(() => {
+    if (!theme) return null;
+    return previewNextIntervals({
+      currentLevel: theme.srsLevel || 0,
+      examDate: profile?.data_prova || null,
+    });
+  }, [theme, profile?.data_prova]);
+
+  const parsedQ = parseInt(newQuestions, 10);
+  const parsedC = parseInt(newCorrect, 10);
+  const validationError =
+    reviewMode === 'questions' && (newQuestions !== '' || newCorrect !== '')
+      ? isNaN(parsedQ) || parsedQ <= 0
+        ? 'Informe ao menos 1 questão realizada.'
+        : isNaN(parsedC) || parsedC < 0
+          ? 'Os acertos não podem ser negativos.'
+          : parsedC > parsedQ
+            ? 'Os acertos não podem ser maiores que o total de questões.'
+            : null
+      : null;
+
+  const handleLogReview = async () => {
+    if (!theme) return;
+    if (reviewMode === 'free' && !newSelfEvaluation) {
+      showToast('Selecione como você se sentiu.', 'warning');
+      return;
+    }
+    if (reviewMode === 'questions') {
+      if (isNaN(parsedQ) || isNaN(parsedC) || parsedQ <= 0 || parsedC < 0 || parsedC > parsedQ) {
+        showToast('Insira valores válidos de questões e acertos.', 'warning');
+        return;
+      }
+    }
+
+    setSaving(true);
+    try {
+      const q = reviewMode === 'free' ? 0 : parsedQ;
+      const c = reviewMode === 'free' ? 0 : parsedC;
+      const sessionAccuracy =
+        reviewMode === 'free'
+          ? newSelfEvaluation === 'confiante'
+            ? 100
+            : newSelfEvaluation === 'razoavel'
+              ? 70
+              : 30
+          : (c / q) * 100;
+
+      const srsResult = calculateNextReview({
+        currentLevel: theme.srsLevel || 0,
+        evaluation: reviewMode === 'free' ? (newSelfEvaluation as 'confiante' | 'razoavel' | 'revisar') : undefined,
+        accuracy: reviewMode === 'questions' ? sessionAccuracy : undefined,
+        examDate: profile?.data_prova || null,
+      });
 
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) return;
@@ -124,7 +149,6 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate, onHistory }) => {
       localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
       const todayStr = localDate.toISOString().split('T')[0];
 
-      // 1. Find the pending review for this theme (Today or Past)
       const { data: pendingReviews } = await supabase
         .from('reviews')
         .select('*')
@@ -134,87 +158,53 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate, onHistory }) => {
         .order('data_prevista', { ascending: true })
         .limit(1);
 
-      let currentReviewId = null;
       if (pendingReviews && pendingReviews.length > 0) {
-        currentReviewId = pendingReviews[0].id;
-      }
-
-      // 2. Update the review to "Done"
-      if (currentReviewId) {
         await supabase
           .from('reviews')
           .update({
             data_realizada: todayStr,
             taxa_acerto: sessionAccuracy,
-            dificuldade_resultante: sessionDifficulty
+            dificuldade_resultante: srsResult.difficulty,
           })
-          .eq('id', currentReviewId);
+          .eq('id', pendingReviews[0].id);
       } else {
-        // If no review was scheduled but user reviewed anyway, create a log?
-        // For now, let's Insert a realized review for record keeping
         await supabase.from('reviews').insert({
           theme_id: theme.id,
-          user_id: session.user.id, // Ensure user_id is set
+          user_id: session.user.id,
           data_prevista: todayStr,
           data_realizada: todayStr,
           taxa_acerto: sessionAccuracy,
-          dificuldade_resultante: sessionDifficulty
+          dificuldade_resultante: srsResult.difficulty,
         });
       }
 
-      // Insert Detailed History Record
       await supabase.from('theme_reviews').insert({
         user_id: session.user.id,
         theme_id: theme.id,
         total_questions: q,
         correct_answers: c,
         accuracy_percent: sessionAccuracy,
-        difficulty: sessionDifficulty
+        difficulty: srsResult.difficulty,
       });
 
-      // Refresh History instantly
-      fetchHistory();
-
-      // 3. Spaced Repetition Logic (SRS)
-      const srsIntervals: Record<string, number[]> = {
-        'Fácil': [1, 7, 30, 90, 180],
-        'Médio': [1, 5, 15, 45, 90],
-        'Difícil': [1, 2, 5, 10, 10]
-      };
-
-      const currentSrsLevel = theme.srsLevel || 0;
-      const newSrsLevel = currentSrsLevel + 1;
-
-      const difficultyKey = sessionDifficulty as 'Fácil' | 'Médio' | 'Difícil';
-      const intervals = srsIntervals[difficultyKey] || srsIntervals['Difícil'];
-
-      // Get interval (days). Use last interval if level exceeds array length.
-      // Level 1 = Index 0 (interval=1)
-      const intervalIndex = Math.min(newSrsLevel - 1, intervals.length - 1);
-      const daysToAdd = intervals[Math.max(0, intervalIndex)];
-
-      const nextDateObj = new Date();
-      nextDateObj.setDate(nextDateObj.getDate() + daysToAdd);
-      // Fix: Adjust for timezone offset
-      nextDateObj.setMinutes(nextDateObj.getMinutes() - nextDateObj.getTimezoneOffset());
-      const calculatedNextReview = nextDateObj.toISOString().split('T')[0];
-
-      // 4. Update Theme Stats
       const newTotal = (theme.questionsTotal || 0) + q;
       const newCorrectTotal = (theme.questionsCorrect || 0) + c;
-      const newRate = (reviewMode === 'free')
-        ? sessionAccuracy
-        : (newTotal > 0 ? Math.round((newCorrectTotal / newTotal) * 100) : 0);
+      const newRate =
+        reviewMode === 'free'
+          ? sessionAccuracy
+          : newTotal > 0
+            ? Math.round((newCorrectTotal / newTotal) * 100)
+            : 0;
 
       const updatePayload: any = {
         total_questoes: newTotal,
         acertos: newCorrectTotal,
         taxa_acerto: newRate,
         ultima_revisao: todayStr,
-        proxima_revisao: calculatedNextReview,
-        dificuldade: sessionDifficulty,
-        srs_level: newSrsLevel,
-        study_mode: reviewMode // Update preference
+        proxima_revisao: srsResult.nextReviewDate,
+        dificuldade: srsResult.difficulty,
+        srs_level: srsResult.nextLevel,
+        study_mode: reviewMode,
       };
 
       if (reviewMode === 'free') {
@@ -222,37 +212,35 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate, onHistory }) => {
       }
 
       const { error: updateError } = await supabase.from('themes').update(updatePayload).eq('id', theme.id);
-
       if (updateError) {
-        console.warn('Initial update failed, trying fallback without new columns...', updateError);
-        // Fallback: Try updating without the new columns (migrations might be missing)
         const fallbackPayload = { ...updatePayload };
         delete fallbackPayload.study_mode;
         delete fallbackPayload.self_evaluation;
-
         const { error: fallbackError } = await supabase.from('themes').update(fallbackPayload).eq('id', theme.id);
         if (fallbackError) throw fallbackError;
       }
 
-      // Update Sync Status
       await supabase
         .from('user_preferences')
         .update({ last_sync_at: new Date().toISOString() })
         .eq('user_id', session.user.id);
 
-      await refreshUserData(); // Trigger global update
-
+      await refreshUserData();
       setIsReviewing(false);
+      showToast(
+        `Revisão salva! Próxima em ${srsResult.intervalDays}d${srsResult.cappedByExam ? ' (ajustada à prova)' : ''}.`,
+        'success'
+      );
       onNavigate(View.DASHBOARD);
-
-    } catch (err) {
-      console.error("Error logging review:", err);
+    } catch {
+      showToast('Erro ao registrar revisão. Tente novamente.', 'error');
+    } finally {
+      setSaving(false);
     }
   };
+
   const confirmDominate = async () => {
     if (!theme) return;
-    // Removed window.confirm, handling via modal
-
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) return;
@@ -263,183 +251,117 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate, onHistory }) => {
 
       const nextDateObj = new Date();
       nextDateObj.setDate(nextDateObj.getDate() + 180);
-      // Fix: Adjust for timezone offset
       nextDateObj.setMinutes(nextDateObj.getMinutes() - nextDateObj.getTimezoneOffset());
-      const nextReviewDate = nextDateObj.toISOString().split('T')[0];
+      let nextReviewDate = nextDateObj.toISOString().split('T')[0];
 
-      await supabase.from('themes').update({
-        status: 'dominado',
-        dificuldade: 'Fácil',
-        srs_level: 5, // Max level for Easy
-        ultima_revisao: todayStr,
-        proxima_revisao: nextReviewDate
-      }).eq('id', theme.id);
+      // Respeita data da prova se for anterior a 180 dias
+      if (profile?.data_prova && profile.data_prova > todayStr && profile.data_prova < nextReviewDate) {
+        nextReviewDate = profile.data_prova;
+      }
 
-      // Update Sync Status
+      await supabase
+        .from('themes')
+        .update({
+          status: 'dominado',
+          dificuldade: 'Fácil',
+          srs_level: 5,
+          ultima_revisao: todayStr,
+          proxima_revisao: nextReviewDate,
+        })
+        .eq('id', theme.id);
+
       await supabase
         .from('user_preferences')
         .update({ last_sync_at: new Date().toISOString() })
         .eq('user_id', session.user.id);
 
-      await refreshUserData(); // Trigger global update
-
+      await refreshUserData();
+      setConfirmDominadoOpen(false);
+      showToast('Tema marcado como dominado!', 'success');
       onNavigate(View.DASHBOARD);
-    } catch (err) {
-      console.error("Error dominating theme:", err);
+    } catch {
+      showToast('Erro ao atualizar tema.', 'error');
     }
   };
 
-  const handleUndoReview = async () => {
-    if (!theme || !reviewHistory || reviewHistory.length === 0) return;
-
-    // 1. Get the last review
+  const executeUndoReview = async () => {
+    if (!theme || reviewHistory.length === 0) return;
     const lastReview = reviewHistory[0];
-
-    // Removed strict DATE check to allow undoing ANY last review if user desires.
-
-
-    if (!confirm("Deseja desfazer a última revisão? Isso reverterá as estatísticas e agendamento.")) return;
 
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) return;
 
-      // 2. Revert Stats
-      const currentTotal = theme.questionsTotal || 0;
-      const currentCorrect = theme.questionsCorrect || 0;
-      const prevTotal = Math.max(0, currentTotal - (lastReview.total_questions || 0));
-      const prevCorrect = Math.max(0, currentCorrect - (lastReview.correct_answers || 0));
+      const prevTotal = Math.max(0, (theme.questionsTotal || 0) - (lastReview.total_questions || 0));
+      const prevCorrect = Math.max(0, (theme.questionsCorrect || 0) - (lastReview.correct_answers || 0));
+      const prevRate = prevTotal > 0 ? Math.round((prevCorrect / prevTotal) * 100) : 0;
 
-      let prevRate = 0;
-      if (prevTotal > 0) {
-        prevRate = Math.round((prevCorrect / prevTotal) * 100);
-      } else {
-        // If we undo the FIRST/ONLY review, stats might go to 0. 
-        // If there was a pre-existing rate (e.g. from import), we might lose it if we just imply 0.
-        // But strictly based on questions math, 0 questions = 0% accuracy usually or keep existing?
-        // Let's assume 0 for safety if total is 0.
-        prevRate = 0;
-      }
-
-      // 3. Revert SRS Level & Difficulty
-      // We can't know for sure what the PREVIOUS difficulty was without storing it in history (we store RESULT difficulty).
-      // We'll decrement SRS level. 
-      // Difficulty: We'll leave it as is or try to infer? 
-      // Better to check the SECOND most recent review in history.
       const secondLastReview = reviewHistory[1];
-      let prevDifficulty = 'Fácil'; // Default fallback
-      if (secondLastReview) {
-        prevDifficulty = secondLastReview.difficulty; // Assuming this field exists and is "Fácil"/"Médio"/"Difícil"
-      } else {
-        // If no previous review, maybe reset to "Fácil" or keep current? 
-        // Let's set to "Fácil" as default for new themes.
-        prevDifficulty = 'Fácil';
-      }
+      const prevDifficulty = secondLastReview?.difficulty || 'Fácil';
+      const prevSrs = Math.max(0, (theme.srsLevel || 0) - 1);
 
-      const currentSrs = theme.srsLevel || 0;
-      const prevSrs = Math.max(0, currentSrs - 1);
+      const localDate = new Date();
+      localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
+      const todayISO = localDate.toISOString().split('T')[0];
 
+      const prevLastReviewDate = secondLastReview
+        ? new Date(secondLastReview.created_at).toISOString().split('T')[0]
+        : null;
 
-      // 4. Revert Dates
-      // "Próxima Revisão" should likely be reset to TODAY (since we are undoing a review that satisfied today's requirement).
-      const localDateStr = new Date().toLocaleDateString('pt-BR').split('/').reverse().join('-');
-      // Actually we use ISO YYYY-MM-DD
-      const todayISO = new Date().toISOString().split('T')[0];
-
-      // "Última Revisão": Set to date of second last review, or NULL.
-      let prevLastReviewDate = null;
-      if (secondLastReview) {
-        prevLastReviewDate = new Date(secondLastReview.created_at).toISOString().split('T')[0];
-      }
-
-      // 5. Update Theme
-      const updatePayload: any = {
-        total_questoes: prevTotal,
-        acertos: prevCorrect,
-        taxa_acerto: prevRate,
-        srs_level: prevSrs,
-        dificuldade: prevDifficulty,
-        proxima_revisao: todayISO, // Make it pending again for today
-        ultima_revisao: prevLastReviewDate
-      };
-
-      await supabase.from('themes').update(updatePayload).eq('id', theme.id);
-
-      // 6. Delete from valid Reviews (Revert Status)
-      // Find the review entry in 'reviews' table for today and set it to NULL (pending) or Delete?
-      // Logic in handleLogReview: IF existing pending found, UPDATE it. ELSE Insert.
-      // So here: Update 'reviews' where theme_id=ID and data_realizada=TODAY -> data_realizada=NULL
+      await supabase
+        .from('themes')
+        .update({
+          total_questoes: prevTotal,
+          acertos: prevCorrect,
+          taxa_acerto: prevRate,
+          srs_level: prevSrs,
+          dificuldade: prevDifficulty,
+          proxima_revisao: todayISO,
+          ultima_revisao: prevLastReviewDate,
+        })
+        .eq('id', theme.id);
 
       await supabase
         .from('reviews')
-        .update({
-          data_realizada: null,
-          taxa_acerto: 0, // Reset these too
-          dificuldade_resultante: null
-        })
+        .update({ data_realizada: null, taxa_acerto: 0, dificuldade_resultante: null })
         .eq('theme_id', theme.id)
         .eq('data_realizada', todayISO);
 
-
-      // 7. Delete Detailed Log (theme_reviews)
       await supabase
         .from('theme_reviews')
         .delete()
-        .eq('id', lastReview.id);
+        .eq('id', lastReview.id)
+        .eq('user_id', session.user.id);
 
-      // Refresh
+      setConfirmUndoOpen(false);
       await refreshUserData();
-      fetchHistory(); // Refresh local history
-      alert("Revisão desfeita com sucesso!");
-      onNavigate(View.DASHBOARD); // Go back to list to see it pending
-
-    } catch (err) {
-      console.error("Error undoing review:", err);
-      alert("Erro ao desfazer.");
+      showToast('Última revisão desfeita com sucesso.', 'info');
+      onNavigate(View.DASHBOARD);
+    } catch {
+      showToast('Erro ao desfazer revisão.', 'error');
     }
   };
 
-
-
   const retentionDelta = React.useMemo(() => {
-    if (!theme || !reviewHistory || reviewHistory.length === 0) return null;
-
-    const lastReview = reviewHistory[0]; // Most recent review
-
-    // Current state (from Theme)
-    const currentTotal = theme.questionsTotal || 0;
-    const currentCorrect = theme.questionsCorrect || 0;
-    const currentRate = theme.retentionRate || 0;
-
-    // State BEFORE the last review
-    const prevTotal = currentTotal - (lastReview.total_questions || 0);
-    const prevCorrect = currentCorrect - (lastReview.correct_answers || 0);
-
-    // If previous total is <= 0, it means the last review was the first one (or data inconsistency)
-    // In this case, we can't calculate a "change" from a previous rate.
-    // However, if it's the first review, the "delta" from 0% is simply the current rate? 
-    // Usually "delta" implies change from previous established performance. 
-    // Let's return null if it's the first review to keep it clean, or we could show positive.
+    if (!theme || reviewHistory.length === 0) return null;
+    const lastReview = reviewHistory[0];
+    const prevTotal = (theme.questionsTotal || 0) - (lastReview.total_questions || 0);
+    const prevCorrect = (theme.questionsCorrect || 0) - (lastReview.correct_answers || 0);
     if (prevTotal <= 0) return null;
-
     const prevRate = Math.round((prevCorrect / prevTotal) * 100);
-    const delta = currentRate - prevRate;
-
-    return delta;
+    return (theme.retentionRate || 0) - prevRate;
   }, [theme, reviewHistory]);
-
-  const handleDominateClick = () => {
-    setConfirmDominadoOpen(true);
-  };
 
   if (loading) {
     return (
       <PageLayout
+        activeView={View.REVIEWS}
+        onNavigate={onNavigate}
         header={<Header title="Carregando..." onBack={() => onNavigate(View.DASHBOARD)} />}
         bottomNav={<Navbar currentView={View.REVIEWS} onNavigate={onNavigate} />}
       >
         <div className="flex h-64 items-center justify-center">
-          <span className="material-symbols-outlined animate-spin text-primary text-4xl">progress_activity</span>
+          <span className="material-symbols-outlined animate-spin text-primary-dark dark:text-primary-light text-4xl" aria-hidden="true">progress_activity</span>
         </div>
       </PageLayout>
     );
@@ -448,14 +370,22 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate, onHistory }) => {
   if (!theme) {
     return (
       <PageLayout
+        activeView={View.REVIEWS}
+        onNavigate={onNavigate}
         header={<Header title="Detalhes do Tema" onBack={() => onNavigate(View.DASHBOARD)} />}
         bottomNav={<Navbar currentView={View.REVIEWS} onNavigate={onNavigate} />}
       >
         <div className="flex h-64 flex-col items-center justify-center p-6 text-center">
-          <span className="material-symbols-outlined text-slate-400 text-6xl mb-4">search_off</span>
+          <span className="material-symbols-outlined text-slate-400 text-6xl mb-4" aria-hidden="true">search_off</span>
           <h2 className="text-xl font-bold text-slate-700 dark:text-slate-300">Tema não encontrado</h2>
           <p className="text-slate-500 mt-2">Não foi possível carregar os detalhes deste tema.</p>
-          <button onClick={() => onNavigate(View.DASHBOARD)} className="mt-6 px-4 py-2 bg-primary text-white rounded-lg font-bold">Voltar ao Início</button>
+          <button
+            type="button"
+            onClick={() => onNavigate(View.DASHBOARD)}
+            className="mt-6 px-4 py-2 bg-primary text-white rounded-lg font-bold"
+          >
+            Voltar ao Início
+          </button>
         </div>
       </PageLayout>
     );
@@ -463,286 +393,329 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate, onHistory }) => {
 
   return (
     <PageLayout
+      activeView={View.REVIEWS}
+      onNavigate={onNavigate}
       header={<Header title="Detalhes do Tema" onBack={() => onNavigate(View.DASHBOARD)} onCalendar={() => onNavigate(View.PLAN)} />}
       bottomNav={<Navbar currentView={View.REVIEWS} onNavigate={onNavigate} />}
     >
-
-      <main className="flex flex-col gap-6 p-4 px-6 w-full mx-auto">
+      <div className="flex flex-col gap-6 p-4 sm:p-6 lg:p-8 w-full max-w-[1360px] mx-auto pb-10">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2 mb-2">
-              <span className="inline-flex items-center rounded-full bg-blue-100 dark:bg-blue-900/30 px-2.5 py-0.5 text-xs font-medium text-blue-800 dark:text-blue-300">
+              <span className="inline-flex items-center rounded-full bg-[#FFF1F2] dark:bg-[#300809] px-2.5 py-0.5 text-xs font-medium text-primary-dark dark:text-primary-light">
                 {theme.specialty}
               </span>
-              <span className="inline-flex items-center rounded-full bg-gray-100 dark:bg-gray-800 px-2.5 py-0.5 text-xs font-medium text-gray-800 dark:text-gray-400">
+              <span className="inline-flex items-center rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-300">
                 {theme.area}
               </span>
             </div>
-            <h1 className="text-3xl font-extrabold tracking-tight leading-tight">{theme.name}</h1>
+            <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight leading-tight">{theme.name}</h1>
           </div>
 
-          {/* Undo Button */}
           {reviewHistory.length > 0 && (
-            <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmUndoOpen(true)}
+              className="flex items-center gap-2 px-3.5 py-2 bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900/40 rounded-xl text-xs font-bold transition-colors self-start md:self-auto"
+            >
+              <span className="material-symbols-outlined text-sm" aria-hidden="true">undo</span>
+              Desfazer Última Revisão
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Coluna esquerda: KPIs + Retenção + Ações */}
+          <div className="lg:col-span-7 space-y-6">
+            <div className="grid grid-cols-2 gap-4">
+              <div className="flex flex-col gap-3 rounded-2xl p-5 bg-surface-light dark:bg-card-dark shadow-sm dark:shadow-card-dark border border-border-light dark:border-border-dark">
+                <div className="flex items-center gap-2 text-ink-secondary dark:text-text-secondary">
+                  <span className="material-symbols-outlined text-xl" aria-hidden="true">calendar_clock</span>
+                  <p className="text-[11px] font-bold uppercase tracking-wider">Próxima Revisão</p>
+                </div>
+                <div>
+                  <p className="text-primary-dark dark:text-primary-light text-lg font-bold leading-tight tabular-nums">
+                    {theme.nextReview
+                      ? new Date(`${theme.nextReview}T00:00:00`).toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' })
+                      : 'Sem data'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-col gap-3 rounded-2xl p-5 bg-surface-light dark:bg-card-dark shadow-sm dark:shadow-card-dark border border-border-light dark:border-border-dark">
+                <div className="flex items-center gap-2 text-ink-secondary dark:text-text-secondary">
+                  <span className="material-symbols-outlined text-xl" aria-hidden="true">psychology</span>
+                  <p className="text-[11px] font-bold uppercase tracking-wider">Nível SRS</p>
+                </div>
+                <div>
+                  <p className="text-lg font-bold leading-tight tabular-nums">Nível {theme.srsLevel}</p>
+                  <div className="flex items-center gap-1.5 mt-1">
+                    <span className={`size-2 rounded-full ${theme.accuracy > 70 ? 'bg-emerald-500' : 'bg-orange-500'}`} aria-hidden="true" />
+                    <p className="text-xs font-medium">{theme.difficulty}</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-surface-light dark:bg-card-dark p-6 shadow-sm dark:shadow-card-dark border border-border-light dark:border-border-dark">
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-ink-secondary dark:text-text-secondary text-sm font-medium">
+                  {theme.studyMode === 'free' ? 'Autoavaliação' : 'Taxa de Retenção'}
+                </p>
+                {theme.studyMode === 'free' ? (
+                  <span className="inline-flex items-center rounded-full bg-[#ECFDF5] dark:bg-[#0B2922] px-2.5 py-0.5 text-xs font-bold text-accent-dark dark:text-accent">
+                    Estudo Livre
+                  </span>
+                ) : (
+                  retentionDelta !== null && retentionDelta !== 0 && (
+                    <div className={`flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold tabular-nums ${retentionDelta > 0 ? 'text-emerald-600 bg-emerald-500/10' : 'text-red-600 bg-red-500/10'}`}>
+                      <span className="material-symbols-outlined text-xs" aria-hidden="true">
+                        {retentionDelta > 0 ? 'trending_up' : 'trending_down'}
+                      </span>
+                      <span>{retentionDelta > 0 ? '+' : ''}{retentionDelta}%</span>
+                    </div>
+                  )
+                )}
+              </div>
+
+              {theme.studyMode === 'free' ? (
+                <div className="flex flex-col gap-2">
+                  <p className="text-lg font-medium text-ink dark:text-[#F5F5F7] capitalize">
+                    {theme.selfEvaluation || 'Não avaliado'}
+                  </p>
+                  <div className="h-2.5 w-full bg-surface-subtle dark:bg-surface-highlight rounded-full overflow-hidden">
+                    <div className="h-full bg-accent-dark dark:bg-accent rounded-full transition-all" style={{ width: `${theme.retentionRate}%` }} />
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <p className="font-display text-4xl font-extrabold leading-tight mb-4 tabular-nums">{theme.retentionRate}%</p>
+                  <div className="h-2.5 w-full bg-surface-subtle dark:bg-surface-highlight rounded-full overflow-hidden">
+                    <div className="h-full bg-primary rounded-full transition-all" style={{ width: `${theme.retentionRate}%` }} />
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
               <button
-                onClick={handleUndoReview}
-                className="flex items-center gap-2 px-3 py-2 bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900/40 rounded-lg text-xs font-bold transition-all"
-                title="Desfazer a última revisão"
+                type="button"
+                onClick={() => {
+                  if (!isOnline) {
+                    showToast('Conecte-se à internet para registrar revisões.', 'warning');
+                    return;
+                  }
+                  setReviewMode(theme.studyMode || 'questions');
+                  setNewQuestions('');
+                  setNewCorrect('');
+                  setNewSelfEvaluation('');
+                  setIsReviewing(true);
+                }}
+                className={`flex items-center justify-center rounded-xl h-12 transition-colors text-white font-display font-bold text-sm shadow-glow-primary ${!isOnline ? 'bg-slate-400 cursor-not-allowed' : 'bg-primary hover:bg-primary-dark'}`}
               >
-                <span className="material-symbols-outlined text-sm">undo</span>
-                Desfazer Revisão
+                <span className="mr-2 material-symbols-outlined text-[20px]" aria-hidden="true">play_circle</span>
+                Revisar Agora
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setConfirmDominadoOpen(true)}
+                className="flex items-center justify-center rounded-xl h-12 border border-border-light dark:border-border-dark-strong bg-surface-light dark:bg-card-dark hover:bg-surface-subtle dark:hover:bg-surface-highlight text-ink dark:text-[#F5F5F7] font-display font-bold text-sm transition-colors"
+              >
+                <span className="mr-2 material-symbols-outlined text-[20px]" aria-hidden="true">check_circle</span>
+                Dominado
               </button>
             </div>
-          )}
-        </div>
-
-        <div className="grid grid-cols-2 gap-4">
-          <div className="flex flex-col gap-3 rounded-xl p-5 bg-white dark:bg-surface-highlight shadow-sm border border-gray-100 dark:border-gray-800">
-            <div className="flex items-center gap-2 text-text-secondary">
-              <span className="material-symbols-outlined text-xl">calendar_clock</span>
-              <p className="text-[10px] font-bold uppercase tracking-wider">Próxima Revisão</p>
-            </div>
-            <div>
-              <p className="text-primary text-lg font-bold leading-tight">
-                {theme.nextReview ? (() => {
-                  const date = new Date(theme.nextReview);
-                  date.setMinutes(date.getMinutes() + date.getTimezoneOffset());
-                  return date.toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' });
-                })() : 'Concluído'}
-              </p>
-              <p className="text-slate-500 text-xs font-medium">{theme.nextReview ? '' : 'Sem data'}</p>
-            </div>
           </div>
-          <div className="flex flex-col gap-3 rounded-xl p-5 bg-white dark:bg-surface-highlight shadow-sm border border-gray-100 dark:border-gray-800">
-            <div className="flex items-center gap-2 text-text-secondary">
-              <span className="material-symbols-outlined text-xl">psychology</span>
-              <p className="text-[10px] font-bold uppercase tracking-wider">Nível SRS</p>
-            </div>
-            <div>
-              <p className="text-lg font-bold leading-tight">Nível {theme.srsLevel}</p>
-              <div className="flex items-center gap-1 mt-1">
-                <span className={`size-2 rounded-full ${theme.accuracy > 70 ? 'bg-green-500' : 'bg-orange-500'}`}></span>
-                <p className="text-xs font-medium">{theme.difficulty}</p>
+
+          {/* Coluna direita sticky: Sessões Anteriores */}
+          <aside className="lg:col-span-5 lg:sticky lg:top-6 rounded-2xl bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark p-5 sm:p-6 space-y-4">
+            <h3 className="text-xs font-bold text-ink-secondary dark:text-text-muted-dark uppercase tracking-widest">
+              Sessões Anteriores
+            </h3>
+            {reviewHistory.length > 0 ? (
+              <div className="flex flex-col gap-3">
+                {reviewHistory.map((review, index) => (
+                  <div key={review.id || index} className="flex items-center justify-between p-4 bg-surface-subtle/60 dark:bg-surface-dark rounded-xl border border-border-light/70 dark:border-border-dark">
+                    <div className="flex items-center gap-3">
+                      <div className={`flex items-center justify-center w-10 h-10 rounded-full shrink-0 ${review.accuracy_percent >= 80 ? 'bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400' : review.accuracy_percent >= 50 ? 'bg-orange-100 text-orange-600 dark:bg-orange-900/30 dark:text-orange-400' : 'bg-red-100 text-red-600 dark:bg-red-900/30 dark:text-red-400'}`}>
+                        <span className="material-symbols-outlined text-xl" aria-hidden="true">
+                          {review.accuracy_percent >= 80 ? 'check_circle' : review.accuracy_percent >= 50 ? 'remove_circle' : 'cancel'}
+                        </span>
+                      </div>
+                      <div>
+                        <p className="text-ink dark:text-[#F5F5F7] font-bold text-sm">
+                          {new Date(review.created_at).toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' }).replace('.', '')}
+                        </p>
+                        <p className="text-ink-secondary dark:text-text-muted-dark text-xs font-medium capitalize">
+                          {String(review.difficulty || '').toLowerCase()}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="text-right tabular-nums">
+                      <p className={`text-lg font-extrabold ${review.accuracy_percent >= 80 ? 'text-emerald-600 dark:text-emerald-400' : review.accuracy_percent >= 50 ? 'text-orange-600 dark:text-orange-400' : 'text-red-500 dark:text-red-400'}`}>
+                        {Math.round(review.accuracy_percent)}%
+                      </p>
+                      <p className="text-ink-secondary dark:text-text-muted-dark text-[11px] font-bold uppercase tracking-wider">Acertos</p>
+                    </div>
+                  </div>
+                ))}
               </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="rounded-xl bg-white dark:bg-surface-highlight p-5 shadow-sm border border-gray-100 dark:border-gray-800">
-          <div className="flex items-center justify-between mb-2">
-            <p className="text-text-secondary text-sm font-medium">
-              {theme.studyMode === 'free' ? 'Autoavaliação' : 'Taxa de Retenção'}
-            </p>
-            {theme.studyMode === 'free' ? (
-              <span className="inline-flex items-center rounded-full bg-indigo-100 dark:bg-indigo-900/30 px-2.5 py-0.5 text-xs font-bold text-indigo-800 dark:text-indigo-300">
-                Estudo Livre
-              </span>
             ) : (
-              retentionDelta !== null && retentionDelta !== 0 && (
-                <div className={`flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold ${retentionDelta > 0
-                  ? 'text-green-500 bg-green-500/10'
-                  : 'text-red-500 bg-red-500/10'
-                  }`}>
-                  <span className="material-symbols-outlined text-xs">
-                    {retentionDelta > 0 ? 'trending_up' : 'trending_down'}
-                  </span>
-                  <span>{retentionDelta > 0 ? '+' : ''}{retentionDelta}%</span>
-                </div>
-              )
+              <div className="text-center py-8 text-ink-secondary dark:text-text-muted-dark text-sm italic bg-surface-subtle/50 dark:bg-surface-dark rounded-xl border border-dashed border-border-light dark:border-border-dark">
+                Nenhuma revisão registrada ainda.
+              </div>
             )}
+          </aside>
+        </div>
+      </div>
+
+      {/* Modal Registrar Revisão */}
+      <ModalBase isOpen={isReviewing} onClose={() => setIsReviewing(false)} title="Como foi a revisão?">
+        <div className="p-6 space-y-4">
+          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setReviewMode('questions')}
+              className={`py-2 rounded-lg text-xs font-bold transition-all ${reviewMode === 'questions' ? 'bg-surface-light dark:bg-surface-highlight shadow-sm text-primary-dark dark:text-primary-light' : 'text-ink-secondary dark:text-text-secondary'}`}
+            >
+              Por Questões
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewMode('free')}
+              className={`py-2 rounded-lg text-xs font-bold transition-all ${reviewMode === 'free' ? 'bg-surface-light dark:bg-surface-highlight shadow-sm text-primary-dark dark:text-primary-light' : 'text-ink-secondary dark:text-text-secondary'}`}
+            >
+              Estudo Livre
+            </button>
           </div>
 
-          {theme.studyMode === 'free' ? (
-            <div className="flex flex-col gap-2">
-              <p className="text-lg font-medium text-slate-700 dark:text-slate-300 capitalize">
-                {theme.selfEvaluation || 'Não avaliado'}
-              </p>
-              <div className="h-2 w-full bg-slate-100 dark:bg-slate-700 rounded-full">
-                <div className="h-full bg-indigo-500 rounded-full transition-all" style={{ width: `${theme.retentionRate}%` }}></div>
-              </div>
-            </div>
-          ) : (
-            <>
-              <p className="text-3xl font-bold leading-tight mb-4">{theme.retentionRate}%</p>
-              <div className="h-2 w-full bg-slate-100 dark:bg-slate-700 rounded-full">
-                <div className="h-full bg-primary rounded-full transition-all" style={{ width: `${theme.retentionRate}%` }}></div>
-              </div>
-            </>
-          )}
-        </div>
-
-
-        <div className="grid grid-cols-2 gap-3">
-          <button
-            onClick={() => {
-              if (!isOnline) {
-                alert("Conecte-se à internet para realizar revisões.");
-                return;
-              }
-              setReviewMode(theme?.studyMode || 'questions');
-              setIsReviewing(true);
-            }}
-            className={`flex items-center justify-center rounded-xl h-12 transition-colors text-white font-bold text-sm shadow-lg shadow-blue-900/20 active:scale-95 ${!isOnline ? 'bg-gray-400 cursor-not-allowed' : 'bg-primary hover:bg-primary-dark'}`}>
-            <span className="mr-2 material-symbols-outlined text-[20px]">play_circle</span>
-            Revisar Agora
-          </button>
-
-          {isReviewing && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm animate-fade-in">
-              <div className="bg-white dark:bg-surface-dark w-full max-w-sm rounded-2xl p-6 shadow-2xl border border-slate-200 dark:border-slate-700">
-                <h3 className="text-xl font-bold text-slate-900 dark:text-white mb-4">Como foi a revisão?</h3>
-
-                <div className="space-y-4">
-                  {/* Study Mode Toggle */}
-                  <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl mb-4">
-                    <button
-                      onClick={() => setReviewMode('questions')}
-                      className={`py-2 rounded-lg text-xs font-bold transition-all ${reviewMode === 'questions' ? 'bg-white dark:bg-slate-700 shadow-sm text-primary' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'}`}
-                    >
-                      Por Questões
-                    </button>
-                    <button
-                      onClick={() => setReviewMode('free')}
-                      className={`py-2 rounded-lg text-xs font-bold transition-all ${reviewMode === 'free' ? 'bg-white dark:bg-slate-700 shadow-sm text-primary' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'}`}
-                    >
-                      Estudo Livre
-                    </button>
-                  </div>
-
-                  {reviewMode === 'free' ? (
-                    <div className="space-y-2">
-                      <label className="block text-sm font-semibold text-slate-600 dark:text-slate-400 mb-1">Como você se sentiu?</label>
-                      <div className="grid grid-cols-3 gap-2">
-                        <button
-                          onClick={() => setNewSelfEvaluation('revisar')}
-                          className={`h-14 rounded-xl font-bold text-sm transition-all border-2 ${newSelfEvaluation === 'revisar' ? 'bg-red-50 dark:bg-red-900/20 border-red-500 text-red-500' : 'bg-white dark:bg-surface-dark border-transparent text-slate-500 hover:bg-slate-50'}`}
-                        >
-                          Preciso Revisar
-                        </button>
-                        <button
-                          onClick={() => setNewSelfEvaluation('razoavel')}
-                          className={`h-14 rounded-xl font-bold text-sm transition-all border-2 ${newSelfEvaluation === 'razoavel' ? 'bg-orange-50 dark:bg-orange-900/20 border-orange-500 text-orange-500' : 'bg-white dark:bg-surface-dark border-transparent text-slate-500 hover:bg-slate-50'}`}
-                        >
-                          Razoável
-                        </button>
-                        <button
-                          onClick={() => setNewSelfEvaluation('confiante')}
-                          className={`h-14 rounded-xl font-bold text-sm transition-all border-2 ${newSelfEvaluation === 'confiante' ? 'bg-green-50 dark:bg-green-900/20 border-green-500 text-green-500' : 'bg-white dark:bg-surface-dark border-transparent text-slate-500 hover:bg-slate-50'}`}
-                        >
-                          Confiante
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <div>
-                        <label className="block text-sm font-semibold text-slate-600 dark:text-slate-400 mb-1">Questões Feitas</label>
-                        <input
-                          type="number"
-                          className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 outline-none focus:border-primary font-bold"
-                          value={newQuestions}
-                          onChange={e => setNewQuestions(e.target.value)}
-                          placeholder="0"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-sm font-semibold text-slate-600 dark:text-slate-400 mb-1">Acertos</label>
-                        <input
-                          type="number"
-                          className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 outline-none focus:border-green-500 font-bold text-green-600"
-                          value={newCorrect}
-                          onChange={e => setNewCorrect(e.target.value)}
-                          placeholder="0"
-                        />
-                      </div>
-                    </>
+          {reviewMode === 'free' ? (
+            <div className="grid grid-cols-3 gap-2">
+              {[
+                { id: 'revisar' as const, label: 'Preciso Revisar', active: 'bg-red-50 dark:bg-red-900/20 border-red-500 text-red-600' },
+                { id: 'razoavel' as const, label: 'Razoável', active: 'bg-orange-50 dark:bg-orange-900/20 border-orange-500 text-orange-600' },
+                { id: 'confiante' as const, label: 'Confiante', active: 'bg-emerald-50 dark:bg-emerald-900/20 border-emerald-500 text-emerald-600' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setNewSelfEvaluation(opt.id)}
+                  className={`p-2 rounded-xl font-bold text-xs border-2 flex flex-col items-center justify-center gap-1 min-h-[68px] ${
+                    newSelfEvaluation === opt.id ? opt.active : 'bg-slate-50 dark:bg-slate-800/60 border-transparent text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <span>{opt.label}</span>
+                  {intervalPreviews && (
+                    <span className="text-[11px] opacity-80">{intervalPreviews[opt.id].label}</span>
                   )}
-                </div>
-
-                <div className="flex gap-3 mt-6">
-                  <button onClick={() => setIsReviewing(false)} className="flex-1 py-3 text-slate-500 font-bold hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors">Cancelar</button>
-                  <button onClick={handleLogReview} className="flex-1 py-3 bg-primary text-white font-bold rounded-xl shadow-lg shadow-primary/20 hover:bg-primary-dark transition-colors">Salvar</button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <button onClick={handleDominateClick} className="flex items-center justify-center rounded-xl h-12 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold text-sm active:scale-95">
-            <span className="mr-2 material-symbols-outlined text-[20px]">check_circle</span>
-            Dominado
-          </button>
-
-
-          {/* Dominate Confirmation Modal */}
-          {confirmDominadoOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm animate-fade-in">
-              <div className="bg-white dark:bg-surface-dark w-full max-w-sm rounded-2xl p-6 shadow-2xl border border-slate-200 dark:border-slate-700">
-                <h3 className="text-xl font-bold text-slate-900 dark:text-white mb-2">Dominar Tema?</h3>
-                <p className="text-slate-600 dark:text-slate-400 text-sm mb-6">
-                  Tem certeza que deseja marcar este tema como <span className="font-bold text-primary">Dominado</span>?
-                  <br /><br />
-                  Ele só aparecerá novamente para revisão daqui a 6 meses.
-                </p>
-
-                <div className="flex gap-3">
-                  <button
-                    onClick={() => setConfirmDominadoOpen(false)}
-                    className="flex-1 py-3 text-slate-500 font-bold hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors"
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    onClick={confirmDominate}
-                    className="flex-1 py-3 bg-primary text-white font-bold rounded-xl shadow-lg shadow-primary/20 hover:bg-primary-dark transition-colors"
-                  >
-                    Sim, Dominado
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-
-        <div className="mt-2">
-          <h3 className="text-sm font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest mb-3">Sessões Anteriores</h3>
-          {reviewHistory.length > 0 ? (
-            <div className="flex flex-col gap-3">
-              {reviewHistory.map((review, index) => (
-                <div key={review.id || index} className="flex items-center justify-between p-4 bg-white dark:bg-surface-highlight rounded-xl border border-slate-100 dark:border-slate-800 shadow-sm">
-                  <div className="flex items-center gap-3">
-                    <div className={`flex items-center justify-center w-10 h-10 rounded-full ${review.accuracy_percent >= 80 ? 'bg-green-100 text-green-600' : review.accuracy_percent >= 50 ? 'bg-orange-100 text-orange-600' : 'bg-red-100 text-red-600'}`}>
-                      <span className="material-symbols-outlined text-xl">
-                        {review.accuracy_percent >= 80 ? 'check_circle' : review.accuracy_percent >= 50 ? 'remove_circle' : 'cancel'}
-                      </span>
-                    </div>
-                    <div>
-                      <p className="text-slate-900 dark:text-white font-bold text-sm">
-                        {new Date(review.created_at).toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' }).replace('.', '')}
-                      </p>
-                      <p className="text-slate-500 text-xs font-medium capitalize">
-                        {review.difficulty.toLowerCase()}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <p className={`text-lg font-extrabold ${review.accuracy_percent >= 80 ? 'text-green-600' : review.accuracy_percent >= 50 ? 'text-orange-600' : 'text-red-500'}`}>
-                      {Math.round(review.accuracy_percent)}%
-                    </p>
-                    <p className="text-slate-400 text-[10px] font-bold uppercase tracking-wider">Acertos</p>
-                  </div>
-                </div>
+                </button>
               ))}
             </div>
           ) : (
-            <div className="text-center py-8 text-slate-500 text-sm italic bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-dashed border-slate-200 dark:border-slate-700">
-              Nenhuma revisão registrada ainda.
+            <div className="space-y-3">
+              <div>
+                <label htmlFor="detail-q" className="block text-sm font-semibold text-slate-600 dark:text-slate-300 mb-1">Questões Feitas</label>
+                <input
+                  id="detail-q"
+                  type="number"
+                  min={1}
+                  className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 outline-none focus:border-primary font-bold"
+                  value={newQuestions}
+                  onChange={(e) => setNewQuestions(e.target.value)}
+                  placeholder="Ex: 10"
+                />
+              </div>
+              <div>
+                <label htmlFor="detail-c" className="block text-sm font-semibold text-slate-600 dark:text-slate-300 mb-1">Acertos</label>
+                <input
+                  id="detail-c"
+                  type="number"
+                  min={0}
+                  max={isNaN(parsedQ) ? undefined : parsedQ}
+                  className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 outline-none focus:border-emerald-500 font-bold text-emerald-600"
+                  value={newCorrect}
+                  onChange={(e) => setNewCorrect(e.target.value)}
+                  placeholder="Ex: 8"
+                />
+              </div>
+              {validationError && (
+                <p role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400">
+                  {validationError}
+                </p>
+              )}
             </div>
           )}
+
+          <div className="flex gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => setIsReviewing(false)}
+              className="flex-1 py-3 text-slate-600 dark:text-slate-300 font-bold hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={handleLogReview}
+              disabled={saving || Boolean(validationError)}
+              className="flex-1 py-3 bg-primary text-white font-bold rounded-xl shadow-lg shadow-primary/20 hover:bg-primary-dark transition-colors disabled:opacity-50"
+            >
+              {saving ? 'Salvando...' : 'Salvar'}
+            </button>
+          </div>
         </div>
-      </main >
+      </ModalBase>
 
+      {/* Modal Dominado */}
+      <ModalBase isOpen={confirmDominadoOpen} onClose={() => setConfirmDominadoOpen(false)} title="Dominar Tema?">
+        <div className="p-6 space-y-5">
+          <p className="text-slate-600 dark:text-slate-300 text-sm leading-relaxed">
+            Tem certeza que deseja marcar este tema como <strong className="text-primary-dark dark:text-primary-light">Dominado</strong>? Ele só voltará para revisão em até 6 meses (ou na data da sua prova, se anterior).
+          </p>
+          <div className="flex gap-3">
+            <button
+              type="button"
+              onClick={() => setConfirmDominadoOpen(false)}
+              className="flex-1 py-3 text-slate-600 dark:text-slate-300 font-bold bg-slate-100 dark:bg-slate-800 rounded-xl"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={confirmDominate}
+              className="flex-1 py-3 bg-primary text-white font-bold rounded-xl hover:bg-primary-dark"
+            >
+              Sim, Dominado
+            </button>
+          </div>
+        </div>
+      </ModalBase>
 
-    </PageLayout >
+      {/* Modal Desfazer Revisão */}
+      <ModalBase isOpen={confirmUndoOpen} onClose={() => setConfirmUndoOpen(false)} title="Desfazer Última Revisão?">
+        <div className="p-6 space-y-5">
+          <p className="text-slate-600 dark:text-slate-300 text-sm leading-relaxed">
+            Isso reverterá as estatísticas e o agendamento da revisão mais recente deste tema.
+          </p>
+          <div className="flex gap-3">
+            <button
+              type="button"
+              onClick={() => setConfirmUndoOpen(false)}
+              className="flex-1 py-3 text-slate-600 dark:text-slate-300 font-bold bg-slate-100 dark:bg-slate-800 rounded-xl"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={executeUndoReview}
+              className="flex-1 py-3 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl"
+            >
+              Desfazer
+            </button>
+          </div>
+        </div>
+      </ModalBase>
+    </PageLayout>
   );
 };
 

@@ -1,6 +1,6 @@
-
-import React, { useState, useEffect } from 'react';
-import { View, Theme } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import { useLocation } from 'react-router-dom';
+import { View } from '../types';
 import { Header, Navbar } from '../components/Layout';
 import { PageLayout } from '../components/PageLayout';
 import { supabase } from '../supabase';
@@ -9,6 +9,39 @@ import { generateTopicIllustration } from '../services/imageService';
 import { useUser } from '../contexts/UserContext';
 import { useAccess, Feature } from '../lib/planAccess';
 import { UpgradeModal } from '../components/UpgradeModal';
+import { calculateNextReview } from '../lib/srs';
+import { linkLessonToTheme } from '../lib/examIntelligence';
+import { useToast } from '../components/Toast';
+
+interface AddThemePrefillState {
+  nome?: string;
+  grande_area?: string;
+  especialidade?: string;
+  lessonId?: string;
+}
+
+const normalizeAreaMatch = (raw: string, available: string[]): string => {
+  const clean = raw.trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  const direct = available.find((a) => a.toLowerCase() === lower);
+  if (direct) return direct;
+  if (lower.includes('cirurgia')) {
+    const match = available.find((a) => a.toLowerCase().includes('cirurgia'));
+    if (match) return match;
+  }
+  if (lower.includes('preventiva')) {
+    const match = available.find((a) => a.toLowerCase().includes('preventiva'));
+    if (match) return match;
+  }
+  if (lower.includes('ginecologia') || lower.includes('obstetr')) {
+    const match = available.find(
+      (a) => a.toLowerCase().includes('ginecologia') || a.toLowerCase().includes('obstetr')
+    );
+    if (match) return match;
+  }
+  return clean;
+};
 
 interface Props {
   onNavigate: (view: View, themeId?: string) => void;
@@ -17,13 +50,24 @@ interface Props {
 }
 
 const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
-  console.log("AddTheme loaded");
+  const location = useLocation();
   const { isOnline } = useNetwork();
-  const { session, profile } = useUser(); // Using Context
+  const { session, profile } = useUser();
+  const { showToast } = useToast();
+  const { canAccess } = useAccess();
+
   const [name, setName] = useState('');
   const [specialty, setSpecialty] = useState('');
   const [area, setArea] = useState('');
-  const [studyDate, setStudyDate] = useState(new Date().toISOString().split('T')[0]);
+  const [linkedLessonId, setLinkedLessonId] = useState<string | null>(null);
+  const [prefilledFromStrategy, setPrefilledFromStrategy] = useState(false);
+  const [prefillApplied, setPrefillApplied] = useState(false);
+  const [suggestedAreaExtra, setSuggestedAreaExtra] = useState<string | null>(null);
+  const [studyDate, setStudyDate] = useState(() => {
+    const localDate = new Date();
+    localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
+    return localDate.toISOString().split('T')[0];
+  });
   const [total, setTotal] = useState<string>('');
   const [correct, setCorrect] = useState<string>('');
   const [studyMode, setStudyMode] = useState<'questions' | 'free'>('questions');
@@ -31,606 +75,498 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
   const [availableAreas, setAvailableAreas] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
-  const { canAccess } = useAccess();
 
   useEffect(() => {
-    // Populate areas from Profile (DB) or Session metadata (Fallback)
     const areas = profile?.especialidades || session?.user.user_metadata?.specialties || [];
-    console.log('[AddTheme] Available Areas Options:', areas);
     setAvailableAreas(areas);
-  }, [profile, session]);
 
-  const [accuracy, setAccuracy] = useState(0);
-  const [difficulty, setDifficulty] = useState('Difícil');
-  const [status, setStatus] = useState('Estudo Inicial');
+    if (prefillApplied) return;
+    const state = (location.state as AddThemePrefillState | null) || null;
+    const params = new URLSearchParams(location.search);
 
-  useEffect(() => {
-    if (studyMode === 'questions') {
-      const t = parseInt(total) || 0;
-      const c = parseInt(correct) || 0;
-      const acc = t > 0 ? Math.round((c / t) * 100) : 0;
-      setAccuracy(acc);
+    const pNome = state?.nome || params.get('nome') || '';
+    const pArea = state?.grande_area || params.get('area') || '';
+    const pEsp = state?.especialidade || params.get('especialidade') || '';
+    const pLessonId = state?.lessonId || params.get('lessonId') || '';
 
-      if (acc >= 80) setDifficulty('Fácil');
-      else if (acc >= 50) setDifficulty('Médio');
-      else setDifficulty('Difícil');
-    } else {
-      // Free Mode Logic
-      if (selfEvaluation === 'confiante') {
-        setAccuracy(100);
-        setDifficulty('Fácil');
-      } else if (selfEvaluation === 'razoavel') {
-        setAccuracy(70);
-        setDifficulty('Médio');
-      } else if (selfEvaluation === 'revisar') {
-        setAccuracy(30);
-        setDifficulty('Difícil');
-      } else {
-        setAccuracy(0);
-        setDifficulty('Difícil');
+    if (pNome || pArea || pEsp || pLessonId) {
+      if (pNome) setName(pNome);
+      if (pEsp) setSpecialty(pEsp);
+      if (pLessonId) setLinkedLessonId(pLessonId);
+      if (pArea) {
+        const matched = normalizeAreaMatch(pArea, areas);
+        setArea(matched);
+        if (!areas.includes(matched)) {
+          setSuggestedAreaExtra(matched);
+        }
       }
+      setPrefilledFromStrategy(true);
+      setPrefillApplied(true);
     }
-  }, [total, correct, studyMode, selfEvaluation]);
+  }, [profile, session, location.state, location.search, prefillApplied]);
 
-  // Calculate Next Review Date Live for UI
-  const getNextReviewDate = () => {
-    // Basic Classification first (duplicate logic for preview)
-    // Basic Classification first (duplicate logic for preview)
-    let acc = 0;
+  const parsedTotal = parseInt(total, 10) || 0;
+  const parsedCorrect = parseInt(correct, 10) || 0;
 
-    if (studyMode === 'questions') {
-      const t = parseInt(total) || 0;
-      const c = parseInt(correct) || 0;
-      acc = t > 0 ? Math.round((c / t) * 100) : 0;
-    } else {
-      if (selfEvaluation === 'confiante') acc = 100;
-      else if (selfEvaluation === 'razoavel') acc = 70;
-      else if (selfEvaluation === 'revisar') acc = 30;
-    }
+  const questionsValidationError =
+    studyMode === 'questions' && (total !== '' || correct !== '')
+      ? parsedTotal < 0 || parsedCorrect < 0
+        ? 'Os valores não podem ser negativos.'
+        : parsedCorrect > parsedTotal
+          ? 'Os acertos não podem ser maiores que o total de questões.'
+          : null
+      : null;
 
-    let diff = 'Difícil';
-    if (acc >= 80) diff = 'Fácil';
-    else if (acc >= 50) diff = 'Médio';
+  const preview = useMemo(() => {
+    const accuracy =
+      studyMode === 'questions'
+        ? parsedTotal > 0 && parsedCorrect <= parsedTotal
+          ? Math.round((parsedCorrect / parsedTotal) * 100)
+          : 0
+        : selfEvaluation === 'confiante'
+          ? 100
+          : selfEvaluation === 'razoavel'
+            ? 70
+            : selfEvaluation === 'revisar'
+              ? 30
+              : 0;
 
-    const intervals: Record<string, number> = { 'Fácil': 7, 'Médio': 3, 'Difícil': 1 };
-    const interval = intervals[diff];
+    const baseDate = new Date(`${studyDate}T00:00:00`);
+    const srs = calculateNextReview({
+      currentLevel: 0,
+      evaluation: studyMode === 'free' ? (selfEvaluation || 'revisar') : undefined,
+      accuracy: studyMode === 'questions' ? accuracy : undefined,
+      examDate: profile?.data_prova || null,
+      today: isNaN(baseDate.getTime()) ? new Date() : baseDate,
+    });
 
-    // Calc Date
-    const study = new Date(studyDate + 'T00:00:00'); // Treat as local YYYY-MM-DD
-    const next = new Date(study);
-    next.setDate(next.getDate() + interval);
+    return { accuracy, srs };
+  }, [studyMode, parsedTotal, parsedCorrect, selfEvaluation, studyDate, profile?.data_prova]);
 
-    // Retroactive Logic
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    // Removed retroactive logic here too to match handleSubmit
-    // if (next <= today) { ... }
-
-    return next;
-  };
-
-  const nextReviewDateObj = getNextReviewDate();
-  const nextReviewLabel = (() => {
+  const nextReviewLabel = useMemo(() => {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const tomorrow = new Date(today);
     tomorrow.setDate(tomorrow.getDate() + 1);
 
-    const d = nextReviewDateObj;
-    d.setHours(0, 0, 0, 0);
+    const target = new Date(`${preview.srs.nextReviewDate}T00:00:00`);
+    if (target.getTime() === today.getTime()) return 'Hoje';
+    if (target.getTime() === tomorrow.getTime()) return 'Amanhã';
+    return target.toLocaleDateString('pt-BR', { day: 'numeric', month: 'numeric' });
+  }, [preview.srs.nextReviewDate]);
 
-    // Simple comparison
-    if (d.getTime() === tomorrow.getTime()) return 'Amanhã';
-    if (d.getTime() === today.getTime()) return 'Hoje';
-    return d.toLocaleDateString('pt-BR', { day: 'numeric', month: 'numeric' });
-  })();
-
-  const handleSubmit = async () => {
-    if (!name || !specialty || !area) return;
-    if (studyMode === 'free' && !selfEvaluation) return; // Validate evaluation
-
-    // --- PREMIUM GUARD: UNLIMITED TOPICS ---
-    if (!canAccess(Feature.UNLIMITED_TOPICS)) {
-      // Check current theme count
-      const { count, error } = await supabase
-        .from('themes')
-        .select('*', { count: 'exact', head: true })
-        .eq('user_id', session?.user.id);
-
-      // Limit updated to 10
-      if (count !== null && count >= 10) {
-        setShowUpgradeModal(true);
-        return;
-      }
-    }
-
-    const t = parseInt(total) || 0;
-    const c = parseInt(correct) || 0;
-
-    // 1. Calculate Accuracy
-    let calculatedAccuracy = 0;
-    let calculatedDifficulty = 'Difícil';
-
-    if (studyMode === 'questions') {
-      calculatedAccuracy = t > 0 ? Math.round((c / t) * 100) : 0;
-      if (calculatedAccuracy >= 80) calculatedDifficulty = 'Fácil';
-      else if (calculatedAccuracy >= 50) calculatedDifficulty = 'Médio';
-    } else {
-      if (selfEvaluation === 'confiante') {
-        calculatedAccuracy = 100;
-        calculatedDifficulty = 'Fácil';
-      } else if (selfEvaluation === 'razoavel') {
-        calculatedAccuracy = 70;
-        calculatedDifficulty = 'Médio';
-      } else if (selfEvaluation === 'revisar') {
-        calculatedAccuracy = 30;
-        calculatedDifficulty = 'Difícil';
-      }
-    }
-
-    // 3. Calculate Review Dates
-    const intervals: Record<string, number[]> = {
-      'Fácil': [7, 30, 90],
-      'Médio': [3, 14, 45],
-      'Difícil': [1, 7, 21]
-    };
-
-    const difficultyKey = calculatedDifficulty as 'Fácil' | 'Médio' | 'Difícil';
-    const selectedIntervals = intervals[difficultyKey] || intervals['Difícil'];
-
-    // --- REPLACED LOGIC START ---
-    // User Requirement: If retroactive (or calculated date <= today), set next review to Tomorrow.
-
-    // We utilize the same logic logic as the UI preview:
-    // First Interval Date
-    const studyFn = new Date(studyDate + 'T00:00:00');
-    const firstInterval = selectedIntervals[0];
-
-    const theoreticalFirstReview = new Date(studyFn);
-    theoreticalFirstReview.setDate(theoreticalFirstReview.getDate() + firstInterval);
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    let actualFirstReview = theoreticalFirstReview;
-    // Removed logic that forced retroactive reviews to "Tomorrow".
-    // Now we respect the calculated date (Study Date + Interval),
-    // so if it falls on Today or in the Past, it will be due immediately.
-
-    const nextReviewDate = actualFirstReview.toISOString().split('T')[0];
-
-    // NOTE: For subsequent reviews (Review 2, 3...), usually we base them off the previous review.
-    // But the current simple logic calculates them from Study Date. 
-    // If Study Date was 1 year ago, Review 2 [30 days] would also be in the past.
-    // For now, to keep it simple and fulfill the immediate request, we calculate valid future dates relative to NOW if needed,
-    // OR just strictly filter future dates as before, but ensuring the first one is nextReviewDate.
-
-    // Let's stick to the existing "filter future themes" logic but ensure our calculated `nextReviewDate` is the primary one.
-
-    const reviewDates = selectedIntervals.map(days => {
-      const d = new Date(studyDate + 'T00:00:00');
-      d.setDate(d.getDate() + days);
-      return d.toISOString().split('T')[0];
+  const persistSuccess = async (themeId: string, userId: string) => {
+    await supabase.from('reviews').insert({
+      theme_id: themeId,
+      user_id: userId,
+      data_prevista: preview.srs.nextReviewDate,
+      taxa_acerto: null,
+      dificuldade_resultante: null,
     });
 
-    // We already fixed the *first* date in `nextReviewDate`.
-    // We should probably allow the system to recalculate the schedule naturally on next review.
-    // So we just ensure `nextReviewDate` is set correctly in the DB theme.
+    generateTopicIllustration(name.trim(), themeId).catch(() => {});
 
-    // And for the `reviews` table (scheduled reviews log), we should ideally insert this `nextReviewDate` and any subsequent valid ones.
-    // The previous logic `futureReviews` might miss the 2nd/3rd review if they were also in the past.
-    // If I studied 1 year ago, ALL generated dates are in the past.
-    // The user wants valid study plan.
-    // If 1st review is forced to tomorrow, 2nd review should be Tomorrow + Interval2? 
-    // Or just 1st review triggers the next steps.
-    // Let's just insert the `nextReviewDate` as the pending review.
+    await supabase
+      .from('user_preferences')
+      .update({ last_sync_at: new Date().toISOString() })
+      .eq('user_id', userId);
+  };
 
-    const todayStr = new Date().toISOString().split('T')[0];
-    // Filter purely future dates from the standard calculation
-    const futureReviews = reviewDates.filter(date => date >= todayStr);
+  const handleSubmit = async () => {
+    if (!name.trim() || !specialty.trim() || !area) {
+      showToast('Preencha nome do tema, especialidade e grande área.', 'warning');
+      return;
+    }
+    if (studyMode === 'free' && !selfEvaluation) {
+      showToast('Selecione como você se sentiu neste estudo.', 'warning');
+      return;
+    }
+    if (questionsValidationError) {
+      showToast(questionsValidationError, 'warning');
+      return;
+    }
 
-    // Ensure our fixed 'nextReviewDate' is included if it's not already covered
-    // Actually, `nextReviewDate` is the crucial one.
-    // --- REPLACED LOGIC END ---
+    setLoading(true);
+    try {
+      if (!canAccess(Feature.UNLIMITED_TOPICS)) {
+        const { count } = await supabase
+          .from('themes')
+          .select('*', { count: 'exact', head: true })
+          .eq('user_id', session?.user.id);
 
-    const { data: userData } = await supabase.auth.getUser();
+        if (count !== null && count >= 10) {
+          setShowUpgradeModal(true);
+          return;
+        }
+      }
 
-    if (userData?.user) {
-      // Insert Theme
+      const { data: userData } = await supabase.auth.getUser();
+      const userId = userData?.user?.id;
+      if (!userId) {
+        showToast('Sessão expirada. Faça login novamente.', 'error');
+        return;
+      }
+
+      const t = studyMode === 'questions' ? parsedTotal : 0;
+      const c = studyMode === 'questions' ? parsedCorrect : 0;
+
       const dbTheme: any = {
-        user_id: userData.user.id,
-        nome: name,
-        especialidade: specialty,
+        user_id: userId,
+        nome: name.trim(),
+        especialidade: specialty.trim(),
         grande_area: area,
         data_estudo_inicial: studyDate,
-        total_questoes: t, // Will be 0 for 'free' study mode
-        acertos: c, // Will be 0 for 'free' study mode
-        taxa_acerto: calculatedAccuracy,
-        dificuldade: calculatedDifficulty,
-        proxima_revisao: nextReviewDate,
-        srs_level: 1,
+        total_questoes: t,
+        acertos: c,
+        taxa_acerto: preview.accuracy,
+        dificuldade: preview.srs.difficulty,
+        proxima_revisao: preview.srs.nextReviewDate,
+        srs_level: preview.srs.nextLevel,
       };
 
-      // Only add new fields if explicitly using Free Mode, or if needed.
-      // This prevents "Column not found" errors if the user hasn't applied the migration yet
-      // and creates a legacy-compatible record for "questions" mode.
       if (studyMode === 'free') {
         dbTheme.study_mode = 'free';
         dbTheme.self_evaluation = selfEvaluation;
-      } else {
-        // Optionally, we could set study_mode = 'questions' if we knew the column exists.
-        // But to be safe against missing column errors, we omit it. 
-        // The DB default is 'questions' anyway (if column exists).
-        // If column doesn't exist, this works fine.
-        // IF the column exists, we might want to save 'questions'. 
-        // But checking schema existence is hard here.
-        // Let's TRY adding study_mode if it's questions, but self_evaluation is the one that errored.
-        // Actually, the user error said "self_evaluation" column not found.
-        // If I omit both, it should be fine.
       }
 
-      const { data: themeData, error: themeError } = await supabase
+      let { data: themeData, error: themeError } = await supabase
         .from('themes')
         .insert(dbTheme)
         .select()
         .single();
 
+      if (
+        themeError &&
+        themeError.message &&
+        (themeError.message.includes('self_evaluation') || themeError.message.includes('study_mode'))
+      ) {
+        const fallbackTheme = { ...dbTheme };
+        delete fallbackTheme.study_mode;
+        delete fallbackTheme.self_evaluation;
+        const retry = await supabase.from('themes').insert(fallbackTheme).select().single();
+        themeData = retry.data;
+        themeError = retry.error;
+      }
+
       if (themeError) {
-        console.error('Error saving theme to DB:', themeError);
-
-        // 0. Column Missing Error (Fallback)
-        // If the error is about missing columns (e.g. "Could not find the 'self_evaluation' column..."),
-        // try saving again WITHOUT those columns.
-        if (themeError.message && (themeError.message.includes('self_evaluation') || themeError.message.includes('study_mode'))) {
-          console.warn("New columns missing in DB. Retrying without them...");
-          const fallbackTheme = { ...dbTheme };
-          delete fallbackTheme.study_mode;
-          delete fallbackTheme.self_evaluation;
-
-          const { data: themeDataFallback, error: themeErrorFallback } = await supabase
-            .from('themes')
-            .insert(fallbackTheme)
-            .select()
-            .single();
-
-          if (themeErrorFallback) {
-            alert(`Erro ao salvar (Fallback falhou): ${themeErrorFallback.message}`);
-            return;
-          }
-          // Success on fallback! Update local variable so the rest of the function works
-          // We need to re-assign themeData to let the flow continue
-          // But 'const' prevents re-assignment. We should refactor or just copy the success logic here.
-          // Refactoring is cleaner. Let's restart the flow with a mutable variable or handle success here.
-
-          // To avoid huge code duplication, let's just reload the page or navigate away? 
-          // No, consistent UX.
-          // We will handle the "Success" part in a unified way if we can get the data.
-
-          // Hack: We can't reassign `themeData`.
-          // Let's change the structure above to use `let`.
-          // For now, let's just recursively call a helper or duplicate the success logic? 
-          // Duplicating the success logic for the fallback is safest to avoid breaking `const` contracts elsewhere.
-
-          if (themeDataFallback) {
-            // --- DUPLICATED SUCCESS LOGIC FOR FALLBACK ---
-            // Insert Scheduled Reviews
-            const others = futureReviews.filter(d => d !== nextReviewDate);
-            const scheduledReviews = [nextReviewDate, ...others];
-
-            if (scheduledReviews.length > 0) {
-              const reviewsToInsert = scheduledReviews.map(date => ({
-                theme_id: themeDataFallback.id,
-                data_prevista: date,
-                taxa_acerto: null,
-                dificuldade_resultante: null
-              }));
-
-              await supabase.from('reviews').insert(reviewsToInsert);
-            }
-
-            generateTopicIllustration(name, themeDataFallback.id);
-
-            await supabase
-              .from('user_preferences')
-              .update({ last_sync_at: new Date().toISOString() })
-              .eq('user_id', userData.user.id);
-
-            onNavigate(View.DASHBOARD);
-            return; // Exit after successful fallback
-          }
-        }
-
-        // 1. Plan Limit Error (Trigger Exception)
-        if (themeError.message && themeError.message.includes('Limite do plano gratuito')) {
+        if (themeError.message?.includes('Limite do plano gratuito')) {
           setShowUpgradeModal(true);
           return;
         }
-
-        // 2. Connection Error
-        if (themeError.message && (themeError.message.includes('fetch') || themeError.message.includes('connection') || !isOnline)) {
-          alert('Erro de conexão. Verifique sua internet e tente novamente.');
+        if (themeError.message?.includes('fetch') || themeError.message?.includes('connection') || !isOnline) {
+          showToast('Erro de conexão. Verifique sua internet e tente novamente.', 'error');
           return;
         }
-
-        // 3. Auth/Permission Error
         if (themeError.code === '42501' || themeError.code === 'PGRST301') {
-          alert('Sessão expirada ou sem permissão. Faça login novamente.');
+          showToast('Sessão expirada ou sem permissão. Faça login novamente.', 'error');
           return;
         }
-
-        // 4. Other DB Errors
-        alert(`Não foi possível salvar: ${themeError.message || 'Erro desconhecido'}`);
+        showToast('Não foi possível salvar o tema. Tente novamente.', 'error');
         return;
       }
 
       if (themeData) {
-        // Insert Scheduled Reviews
-        // We only really NEED to insert the NEXT review. 
-        // Inserting 2nd/3rd steps now might be redundant if the algorithm changes later, but let's persist.
-        // We make sure `nextReviewDate` is the first one.
-
-        // Remove `nextReviewDate` from futureReviews to avoid duplicates if it matches
-        const others = futureReviews.filter(d => d !== nextReviewDate);
-        const scheduledReviews = [nextReviewDate, ...others];
-
-        if (scheduledReviews.length > 0) {
-          const reviewsToInsert = scheduledReviews.map(date => ({
-            theme_id: themeData.id,
-            data_prevista: date,
-            taxa_acerto: null,
-            dificuldade_resultante: null
-          }));
-
-          const { error: reviewsError } = await supabase
-            .from('reviews')
-            .insert(reviewsToInsert);
-
-          if (reviewsError) {
-            console.error("Error creating reviews:", reviewsError);
-          }
+        if (linkedLessonId) {
+          linkLessonToTheme(linkedLessonId, themeData.id);
         }
-        // ... (rest of function unchanged)
-
-
-        // Trigger Image Generation
-        generateTopicIllustration(name, themeData.id).then(url => {
-          console.log('Image generated for theme:', name);
-        });
-
-        // Update Sync Status
-        await supabase
-          .from('user_preferences')
-          .update({ last_sync_at: new Date().toISOString() })
-          .eq('user_id', userData.user.id);
-
-        // Update Local
-        const newTheme: Theme = {
-          id: themeData.id,
-          name: themeData.nome,
-          specialty: themeData.especialidade,
-          area: themeData.grande_area,
-          accuracy: themeData.taxa_acerto,
-          lastReview: 'Hoje',
-          nextReview: themeData.proxima_revisao || 'Nenhuma',
-          srsLevel: themeData.srs_level,
-          difficulty: themeData.dificuldade as 'Fácil' | 'Médio' | 'Difícil',
-          retentionRate: themeData.taxa_acerto,
-          questionsTotal: themeData.total_questoes,
-          questionsCorrect: themeData.acertos,
-          studyMode: themeData.study_mode,
-          selfEvaluation: themeData.self_evaluation
-        };
-
-        // onSave(newTheme);
+        await persistSuccess(themeData.id, userId);
+        showToast('Tema salvo e revisão agendada!', 'success');
         onNavigate(View.DASHBOARD);
       }
+    } finally {
+      setLoading(false);
     }
   };
 
-  const difficultyColor = difficulty === 'Fácil' ? 'text-green-500' : difficulty === 'Médio' ? 'text-orange-500' : 'text-red-500';
-  const difficultyBg = difficulty === 'Fácil' ? 'bg-green-500' : difficulty === 'Médio' ? 'bg-orange-500' : 'bg-red-500';
+  const difficulty = preview.srs.difficulty;
+  const difficultyColor = difficulty === 'Fácil' ? 'text-emerald-500' : difficulty === 'Médio' ? 'text-orange-500' : 'text-red-500';
+  const difficultyBg = difficulty === 'Fácil' ? 'bg-emerald-500' : difficulty === 'Médio' ? 'bg-orange-500' : 'bg-red-500';
 
-  const header = (
-    <Header
-      title="Novo Tema"
-      onBack={onBack}
-      onHistory={onHistory}
-    />
-  );
+  const header = <Header title="Novo Tema" onBack={onBack} onHistory={onHistory} />;
 
   return (
     <PageLayout
       header={header}
+      activeView={View.ADD_THEME}
+      onNavigate={onNavigate}
       bottomNav={<Navbar currentView={View.ADD_THEME} onNavigate={onNavigate} />}
     >
-      <div className="flex flex-col h-full bg-background-light dark:bg-background-dark text-slate-900 dark:text-white">
-
-
-        <main className="flex-1 pb-32 relative w-full max-w-md lg:max-w-3xl xl:max-w-4xl mx-auto">
-          <div className="px-4 py-6 space-y-6">
-            <div className="space-y-2">
-              <label className="block text-sm font-semibold">Nome do Tema</label>
-              <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="w-full h-14 px-4 rounded-xl bg-white dark:bg-surface-dark border border-slate-200 dark:border-slate-700 focus:border-primary focus:ring-1 focus:ring-primary placeholder-slate-400 transition-all outline-none"
-                placeholder="ex: Infarto Agudo do Miocárdio"
-                type="text"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <label className="block text-sm font-semibold">Especialidade</label>
-                <input
-                  value={specialty}
-                  onChange={(e) => setSpecialty(e.target.value)}
-                  className="w-full h-14 px-4 rounded-xl bg-white dark:bg-surface-dark border border-slate-200 dark:border-slate-700 focus:border-primary focus:ring-1 focus:ring-primary placeholder-slate-400 transition-all outline-none"
-                  placeholder="ex: Cardiologia"
-                  type="text"
-                />
+      <div className="flex flex-col min-h-full bg-background-light dark:bg-background-dark text-ink dark:text-[#F5F5F7]">
+        <div className="w-full max-w-[1280px] mx-auto p-4 sm:p-6 lg:p-8 pb-28 lg:pb-10">
+          {prefilledFromStrategy && (
+            <div className="mb-6 flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-[#FFF1F2] dark:bg-[#300809] border border-primary/25 text-xs">
+              <div className="flex items-center gap-2 text-primary-dark dark:text-primary-light font-semibold">
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">auto_awesome</span>
+                <span>Pré-preenchido pelo Cronograma MedCof / Rota 90%</span>
               </div>
-              <div className="space-y-2">
-                <label className="block text-sm font-semibold">Grande Área</label>
-                <div className="relative">
-                  <select
-                    value={area}
-                    onChange={(e) => setArea(e.target.value)}
-                    className="w-full h-14 px-4 pr-10 rounded-xl bg-white dark:bg-surface-dark border border-slate-200 dark:border-slate-700 focus:border-primary focus:ring-1 focus:ring-primary appearance-none outline-none bg-none"
-                  >
-                    <option value="" disabled>Selecionar</option>
-                    {availableAreas.map(a => (
-                      <option key={a} value={a}>{a}</option>
-                    ))}
-                  </select>
-                  <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-slate-500">
-                    <span className="material-symbols-outlined">arrow_drop_down</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setName('');
+                  setSpecialty('');
+                  setArea('');
+                  setLinkedLessonId(null);
+                  setSuggestedAreaExtra(null);
+                  setPrefilledFromStrategy(false);
+                }}
+                className="font-bold text-primary-dark dark:text-primary-light hover:underline shrink-0"
+              >
+                Limpar
+              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* Coluna esquerda: Formulário estruturado em cards */}
+            <div className="lg:col-span-7 space-y-6">
+              <section className="rounded-2xl bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark p-5 sm:p-6 space-y-5">
+                <div>
+                  <h2 className="font-display text-base font-extrabold text-ink dark:text-[#F5F5F7]">
+                    Identificação do Tema
+                  </h2>
+                  <p className="text-xs text-ink-secondary dark:text-text-muted-dark">
+                    Informe o tópico estudado, sua especialidade e grande área
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <label htmlFor="add-theme-name" className="block text-sm font-semibold">Nome do Tema</label>
+                  <input
+                    id="add-theme-name"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="w-full h-12 px-4 rounded-xl bg-surface-subtle/60 dark:bg-surface-dark border border-border-light dark:border-border-dark focus:border-primary focus:ring-1 focus:ring-primary placeholder-ink-secondary/60 outline-none"
+                    placeholder="ex: Infarto Agudo do Miocárdio"
+                    type="text"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <label htmlFor="add-theme-spec" className="block text-sm font-semibold">Especialidade</label>
+                    <input
+                      id="add-theme-spec"
+                      value={specialty}
+                      onChange={(e) => setSpecialty(e.target.value)}
+                      className="w-full h-12 px-4 rounded-xl bg-surface-subtle/60 dark:bg-surface-dark border border-border-light dark:border-border-dark focus:border-primary focus:ring-1 focus:ring-primary placeholder-ink-secondary/60 outline-none"
+                      placeholder="ex: Cardiologia"
+                      type="text"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <label htmlFor="add-theme-area" className="block text-sm font-semibold">Grande Área</label>
+                    <div className="relative">
+                      <select
+                        id="add-theme-area"
+                        value={area}
+                        onChange={(e) => setArea(e.target.value)}
+                        className="w-full h-12 px-4 pr-10 rounded-xl bg-surface-subtle/60 dark:bg-surface-dark border border-border-light dark:border-border-dark focus:border-primary focus:ring-1 focus:ring-primary appearance-none outline-none bg-none"
+                      >
+                        <option value="" disabled>Selecionar</option>
+                        {suggestedAreaExtra && !availableAreas.includes(suggestedAreaExtra) && (
+                          <option value={suggestedAreaExtra}>
+                            {suggestedAreaExtra} (sugerida)
+                          </option>
+                        )}
+                        {availableAreas.map((a) => (
+                          <option key={a} value={a}>{a}</option>
+                        ))}
+                      </select>
+                      <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-ink-secondary" aria-hidden="true">
+                        <span className="material-symbols-outlined">arrow_drop_down</span>
+                      </div>
+                    </div>
                   </div>
                 </div>
-              </div>
-            </div>
+              </section>
 
-            <div className="h-px bg-slate-200 dark:bg-slate-800 w-full"></div>
+              <section className="rounded-2xl bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark p-5 sm:p-6 space-y-5">
+                <div>
+                  <h2 className="font-display text-base font-extrabold text-ink dark:text-[#F5F5F7]">
+                    Modo e Dados de Desempenho
+                  </h2>
+                  <p className="text-xs text-ink-secondary dark:text-text-muted-dark">
+                    Registre questões feitas ou sua autoavaliação para agendar o SRS
+                  </p>
+                </div>
 
-            <div className="space-y-2">
-              <label className="block text-sm font-semibold">Modo de Estudo</label>
-              <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
-                <button
-                  onClick={() => setStudyMode('questions')}
-                  className={`py-2 rounded-lg text-sm font-bold transition-all ${studyMode === 'questions' ? 'bg-white dark:bg-slate-700 shadow-sm text-primary' : 'text-slate-500'}`}
-                >
-                  Por Questões
-                </button>
-                <button
-                  onClick={() => setStudyMode('free')}
-                  className={`py-2 rounded-lg text-sm font-bold transition-all ${studyMode === 'free' ? 'bg-white dark:bg-slate-700 shadow-sm text-primary' : 'text-slate-500'}`}
-                >
-                  Estudo Livre
-                </button>
-              </div>
-            </div>
+                <div className="space-y-2">
+                  <label className="block text-sm font-semibold">Modo de Estudo</label>
+                  <div className="grid grid-cols-2 gap-2 p-1 bg-surface-subtle dark:bg-surface-dark rounded-xl border border-border-light/70 dark:border-border-dark">
+                    <button
+                      type="button"
+                      onClick={() => setStudyMode('questions')}
+                      className={`py-2.5 rounded-lg text-sm font-bold transition-all ${studyMode === 'questions' ? 'bg-surface-light dark:bg-surface-highlight shadow-sm text-primary-dark dark:text-primary-light' : 'text-ink-secondary dark:text-text-secondary'}`}
+                    >
+                      Por Questões
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStudyMode('free')}
+                      className={`py-2.5 rounded-lg text-sm font-bold transition-all ${studyMode === 'free' ? 'bg-surface-light dark:bg-surface-highlight shadow-sm text-primary-dark dark:text-primary-light' : 'text-ink-secondary dark:text-text-secondary'}`}
+                    >
+                      Estudo Livre
+                    </button>
+                  </div>
+                </div>
 
-            <div className="h-px bg-slate-200 dark:bg-slate-800 w-full"></div>
-
-            <div className="space-y-5">
-              <h3 className="text-sm font-bold uppercase tracking-wider text-slate-500">Dados de Desempenho</h3>
-              <div className="space-y-2">
-                <label className="block text-sm font-semibold">Data do Estudo</label>
-                <div className="relative flex items-center">
+                <div className="space-y-2">
+                  <label htmlFor="add-theme-date" className="block text-sm font-semibold">Data do Estudo</label>
                   <input
+                    id="add-theme-date"
                     type="date"
                     value={studyDate}
                     onChange={(e) => setStudyDate(e.target.value)}
-                    className="w-full h-14 px-4 rounded-xl bg-white dark:bg-surface-dark border border-slate-200 dark:border-slate-700 focus:border-primary focus:ring-1 focus:ring-primary outline-none"
+                    className="w-full h-12 px-4 rounded-xl bg-surface-subtle/60 dark:bg-surface-dark border border-border-light dark:border-border-dark focus:border-primary outline-none"
                   />
                 </div>
-              </div>
 
-              <div className="grid grid-cols-2 gap-4">
-                {studyMode === 'questions' ? (
-                  <>
-                    <div className="space-y-2">
-                      <label className="block text-sm font-semibold">Total de Questões</label>
-                      <input
-                        className="w-full h-14 px-4 text-center text-lg font-medium rounded-xl bg-white dark:bg-surface-dark border border-slate-200 dark:border-slate-700 focus:border-primary focus:ring-1 focus:ring-primary outline-none"
-                        inputMode="numeric"
-                        placeholder="0"
-                        type="number"
-                        value={total}
-                        onChange={(e) => setTotal(e.target.value)}
-                      />
+                <div className="grid grid-cols-2 gap-4">
+                  {studyMode === 'questions' ? (
+                    <>
+                      <div className="space-y-2">
+                        <label htmlFor="add-theme-total" className="block text-sm font-semibold">Total de Questões</label>
+                        <input
+                          id="add-theme-total"
+                          className="w-full h-14 px-4 text-center text-lg font-bold tabular-nums rounded-xl bg-surface-subtle/60 dark:bg-surface-dark border border-border-light dark:border-border-dark focus:border-primary outline-none"
+                          inputMode="numeric"
+                          min={0}
+                          placeholder="0"
+                          type="number"
+                          value={total}
+                          onChange={(e) => setTotal(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <label htmlFor="add-theme-correct" className="block text-sm font-semibold text-[#047857] dark:text-[#34D399]">Acertos</label>
+                        <input
+                          id="add-theme-correct"
+                          className="w-full h-14 px-4 text-center text-lg font-bold tabular-nums rounded-xl bg-surface-subtle/60 dark:bg-surface-dark border border-border-light dark:border-border-dark focus:border-[#059669] text-[#047857] dark:text-[#34D399] outline-none"
+                          inputMode="numeric"
+                          min={0}
+                          placeholder="0"
+                          type="number"
+                          value={correct}
+                          onChange={(e) => setCorrect(e.target.value)}
+                        />
+                      </div>
+                      {questionsValidationError && (
+                        <p role="alert" className="col-span-2 text-xs font-semibold text-red-600 dark:text-red-400">
+                          {questionsValidationError}
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <div className="col-span-2 space-y-2">
+                      <label className="block text-sm font-semibold">Como você se sentiu?</label>
+                      <div className="grid grid-cols-3 gap-2">
+                        {[
+                          { id: 'revisar' as const, label: 'Preciso Revisar', active: 'bg-[#FFF1F2] dark:bg-[#300809] border-primary text-primary-dark dark:text-primary-light' },
+                          { id: 'razoavel' as const, label: 'Razoável', active: 'bg-[#FFFBEB] dark:bg-[#2D2008] border-[#D97706] text-[#B45309] dark:text-[#FBBF24]' },
+                          { id: 'confiante' as const, label: 'Confiante', active: 'bg-[#ECFDF5] dark:bg-[#0B2922] border-[#059669] text-[#047857] dark:text-[#34D399]' },
+                        ].map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setSelfEvaluation(opt.id)}
+                            className={`h-14 rounded-xl font-bold text-sm border-2 transition-colors ${
+                              selfEvaluation === opt.id
+                                ? opt.active
+                                : 'bg-surface-subtle/60 dark:bg-surface-dark border-border-light dark:border-border-dark text-ink-secondary dark:text-text-secondary'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                    <div className="space-y-2">
-                      <label className="block text-sm font-semibold text-green-600 dark:text-green-400">Acertos</label>
-                      <input
-                        className="w-full h-14 px-4 text-center text-lg font-medium rounded-xl bg-white dark:bg-surface-dark border border-slate-200 dark:border-slate-700 focus:border-green-500 focus:ring-1 focus:ring-green-500 text-green-600 dark:text-green-400 outline-none"
-                        inputMode="numeric"
-                        placeholder="0"
-                        type="number"
-                        value={correct}
-                        onChange={(e) => setCorrect(e.target.value)}
-                      />
-                    </div>
-                  </>
-                ) : (
-                  <div className="col-span-2 space-y-2">
-                    <label className="block text-sm font-semibold">Como você se sentiu?</label>
-                    <div className="grid grid-cols-3 gap-2">
-                      <button
-                        onClick={() => setSelfEvaluation('revisar')}
-                        className={`h-14 rounded-xl font-bold text-sm transition-all border-2 ${selfEvaluation === 'revisar' ? 'bg-red-50 dark:bg-red-900/20 border-red-500 text-red-500' : 'bg-white dark:bg-surface-dark border-transparent text-slate-500 hover:bg-slate-50'}`}
-                      >
-                        Preciso Revisar
-                      </button>
-                      <button
-                        onClick={() => setSelfEvaluation('razoavel')}
-                        className={`h-14 rounded-xl font-bold text-sm transition-all border-2 ${selfEvaluation === 'razoavel' ? 'bg-orange-50 dark:bg-orange-900/20 border-orange-500 text-orange-500' : 'bg-white dark:bg-surface-dark border-transparent text-slate-500 hover:bg-slate-50'}`}
-                      >
-                        Razoável
-                      </button>
-                      <button
-                        onClick={() => setSelfEvaluation('confiante')}
-                        className={`h-14 rounded-xl font-bold text-sm transition-all border-2 ${selfEvaluation === 'confiante' ? 'bg-green-50 dark:bg-green-900/20 border-green-500 text-green-500' : 'bg-white dark:bg-surface-dark border-transparent text-slate-500 hover:bg-slate-50'}`}
-                      >
-                        Confiante
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              </section>
             </div>
 
-            <div className="mt-8 relative overflow-hidden rounded-2xl bg-white dark:bg-surface-dark border border-slate-200 dark:border-slate-700 shadow-sm">
-              <div className="absolute top-0 right-0 -mt-4 -mr-4 w-24 h-24 bg-primary/10 rounded-full blur-2xl"></div>
-              <div className="absolute bottom-0 left-0 -mb-4 -ml-4 w-20 h-20 bg-blue-500/10 rounded-full blur-xl"></div>
-              <div className="relative p-5">
-                <div className="flex items-center gap-2 mb-4">
-                  <span className="material-symbols-outlined text-primary text-xl">analytics</span>
-                  <h3 className="text-base font-bold">Análise</h3>
+            {/* Coluna direita sticky: Prévia SRS + Ações Desktop */}
+            <aside className="lg:col-span-5 lg:sticky lg:top-6 space-y-4">
+              <div className="rounded-2xl bg-surface-light dark:bg-card-dark border border-border-light dark:border-border-dark shadow-sm dark:shadow-card-dark p-6 space-y-5">
+                <div className="flex items-center gap-2">
+                  <span className="size-9 rounded-xl bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light flex items-center justify-center shrink-0">
+                    <span className="material-symbols-outlined text-xl" aria-hidden="true">analytics</span>
+                  </span>
+                  <div>
+                    <h3 className="font-display text-base font-extrabold">Prévia da Repetição Espaçada</h3>
+                    <p className="text-xs text-ink-secondary dark:text-text-muted-dark">
+                      Cálculo automático da próxima revisão
+                    </p>
+                  </div>
                 </div>
-                <div className="grid grid-cols-2 gap-6">
-                  <div className="flex flex-col">
-                    <span className="text-xs font-medium text-slate-500 uppercase tracking-wide mb-1">Dificuldade</span>
+
+                <div className="grid grid-cols-2 gap-4 pt-1">
+                  <div className="rounded-xl p-4 bg-surface-subtle/70 dark:bg-surface-dark border border-border-light/70 dark:border-border-dark flex flex-col gap-1">
+                    <span className="text-[11px] font-bold text-ink-secondary dark:text-text-muted-dark uppercase tracking-wide">
+                      Dificuldade
+                    </span>
                     <div className="flex items-baseline gap-2">
-                      <span className={`text-2xl font-bold ${difficultyColor}`}>{difficulty}</span>
-                      <span className={`text-sm font-medium ${difficultyColor}/80`}>{accuracy}%</span>
+                      <span className={`font-display text-xl font-extrabold ${difficultyColor}`}>{difficulty}</span>
+                      <span className={`text-xs font-bold tabular-nums ${difficultyColor}`}>{preview.accuracy}%</span>
                     </div>
-                    <div className="w-full bg-slate-200 dark:bg-slate-700 h-1.5 rounded-full mt-2 overflow-hidden">
-                      <div className={`${difficultyBg} h-full rounded-full transition-all duration-500`} style={{ width: `${accuracy}%` }}></div>
+                    <div className="w-full bg-border-light/70 dark:bg-surface-highlight h-1.5 rounded-full mt-2 overflow-hidden">
+                      <div className={`${difficultyBg} h-full rounded-full transition-all duration-500`} style={{ width: `${preview.accuracy}%` }} />
                     </div>
                   </div>
-                  <div className="flex flex-col">
-                    <span className="text-xs font-medium text-slate-500 uppercase tracking-wide mb-1">Próxima Revisão</span>
-                    <div className="flex items-baseline gap-2">
-                      <span className="text-2xl font-bold capitalize">{nextReviewLabel}</span>
-                    </div>
-                    <span className="text-xs text-primary mt-1 font-medium">Repetição Espaçada Ativa</span>
+                  <div className="rounded-xl p-4 bg-surface-subtle/70 dark:bg-surface-dark border border-border-light/70 dark:border-border-dark flex flex-col gap-1">
+                    <span className="text-[11px] font-bold text-ink-secondary dark:text-text-muted-dark uppercase tracking-wide">
+                      Próxima Revisão
+                    </span>
+                    <span className="font-display text-xl font-extrabold capitalize tabular-nums">{nextReviewLabel}</span>
+                    <span className="text-[11px] text-primary-dark dark:text-primary-light mt-1 font-semibold">
+                      {preview.srs.cappedByExam ? 'Ajustada à data da prova' : `Intervalo de ${preview.srs.intervalDays}d`}
+                    </span>
                   </div>
+                </div>
+
+                <div className="hidden lg:flex flex-col gap-2.5 pt-2 border-t border-border-light/70 dark:border-border-dark">
+                  <button
+                    type="button"
+                    onClick={handleSubmit}
+                    disabled={loading || !name.trim() || !specialty.trim() || !area || Boolean(questionsValidationError)}
+                    className="w-full h-12 bg-primary hover:bg-primary-dark disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl font-display font-bold text-sm shadow-glow-primary flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">save</span>
+                    {loading ? 'Salvando...' : 'Salvar Tema'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onBack}
+                    className="w-full h-11 bg-surface-subtle dark:bg-surface-highlight hover:border-border-dark-strong border border-border-light dark:border-border-dark text-ink dark:text-[#F5F5F7] rounded-xl font-bold text-sm transition-colors"
+                  >
+                    Cancelar
+                  </button>
                 </div>
               </div>
-            </div>
+            </aside>
           </div>
-        </main>
-
-        <div className="fixed bottom-[100px] left-0 right-0 px-4 z-10 w-full max-w-md mx-auto pointer-events-none">
-          <button
-            onClick={handleSubmit}
-            disabled={!name || !specialty || !area}
-            className="pointer-events-auto w-full h-14 bg-primary hover:bg-primary-dark disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl font-bold text-lg shadow-lg shadow-primary/25 flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
-          >
-            <span className="material-symbols-outlined">save</span>
-            Salvar Tema
-          </button>
         </div>
 
+        {/* Barra inferior fixa apenas no mobile */}
+        <div className="lg:hidden fixed bottom-[84px] left-0 right-0 px-4 z-10 w-full max-w-md mx-auto pointer-events-none">
+          <button
+            type="button"
+            onClick={handleSubmit}
+            disabled={loading || !name.trim() || !specialty.trim() || !area || Boolean(questionsValidationError)}
+            className="pointer-events-auto w-full h-14 bg-primary hover:bg-primary-dark disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl font-bold text-lg shadow-lg shadow-primary/25 flex items-center justify-center gap-2 transition-colors"
+          >
+            <span className="material-symbols-outlined" aria-hidden="true">save</span>
+            {loading ? 'Salvando...' : 'Salvar Tema'}
+          </button>
+        </div>
       </div>
+
       <UpgradeModal
         isOpen={showUpgradeModal}
         onClose={() => setShowUpgradeModal(false)}
         onNavigate={onNavigate}
         title="Limite de Temas Atingido"
-        description="No plano gratuito você pode criar até 10 temas. Faça upgrade para criar ilimitados."
+        description="No plano gratuito você pode criar até 10 temas ativos. Faça upgrade para criar temas ilimitados."
       />
     </PageLayout>
   );
