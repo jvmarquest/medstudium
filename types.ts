@@ -40,6 +40,9 @@ export interface Theme {
   lastReview: string;
   nextReview: string;
   srsLevel: number;
+  srsStability?: number | null;
+  srsDifficulty?: number | null;
+  srsLapses?: number;
   difficulty: 'Fácil' | 'Médio' | 'Difícil' | 'Falha';
   retentionRate: number;
   questionsTotal: number;

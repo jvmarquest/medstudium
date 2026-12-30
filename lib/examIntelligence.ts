@@ -9,6 +9,10 @@ import {
 } from './medcofSchedule.ts';
 import { notifyLocalDiskChange } from './localDiskSync.ts';
 import { emitStudyMutation } from './studySyncBus.ts';
+import {
+  computeAdaptiveQuestionDosage,
+  type AdaptiveDosageMode,
+} from './srs.ts';
 
 export type ExamId = 'SCMBH' | 'FELUMA' | 'PSU-MG';
 export type ExamTier = 'S' | 'A' | 'B' | 'C';
@@ -132,6 +136,9 @@ export interface StudentThemeRow {
   total_questoes?: number | null;
   acertos?: number | null;
   srs_level?: number | null;
+  srs_stability?: number | null;
+  srs_difficulty?: number | null;
+  srs_lapses?: number | null;
   proxima_revisao?: string | null;
   ultima_revisao?: string | null;
 }
@@ -170,6 +177,10 @@ export interface EvaluatedLesson {
   examMetrics: LessonExamMetric[];
   questionMultiplier: number;
   suggestedQuestions: number;
+  dosageMode: AdaptiveDosageMode;
+  dosageLabel: string;
+  dosageReason: string;
+  posteriorAccuracy: number | null;
   reasons: string[];
   primaryReason: string;
   isCompleted: boolean;
@@ -226,6 +237,11 @@ export interface ThemeExamBadge {
   maxBoost: number;
   divergenceAlert: boolean;
   gapTo90: number | null;
+  suggestedQuestions: number;
+  dosageMode: AdaptiveDosageMode;
+  dosageLabel: string;
+  dosageReason: string;
+  posteriorAccuracy: number | null;
 }
 
 // ============================================================================
@@ -1488,7 +1504,8 @@ function evaluateLessonForExams(
   completedSet: Set<string>,
   themes: StudentThemeRow[],
   lessonThemeLinks: Record<string, string>,
-  today: Date
+  today: Date,
+  targetAccuracy: TargetAccuracy = 90
 ): EvaluatedLesson {
   const matchedTopicKeys = matchTopicKeysForLesson(lesson);
   const examMetrics: LessonExamMetric[] = [];
@@ -1576,7 +1593,7 @@ function evaluateLessonForExams(
   const currentAccuracy =
     totalQ > 0 ? Math.round((correctQ / totalQ) * 100) : matchedTheme && typeof matchedTheme.taxa_acerto === 'number' ? Math.round(matchedTheme.taxa_acerto) : null;
   const isOverdue = matchedTheme ? isDateBeforeToday(matchedTheme.proxima_revisao, today) : false;
-  const gapTo90 = totalQ > 0 && currentAccuracy !== null ? Math.max(0, 90 - currentAccuracy) : null;
+  const gapTo90 = totalQ > 0 && currentAccuracy !== null ? Math.max(0, targetAccuracy - currentAccuracy) : null;
 
   // (e) Proximidade do Bloco MedCof (0..12)
   const blockDiff = lesson.block - currentBlock;
@@ -1610,22 +1627,22 @@ function evaluateLessonForExams(
 
   const actionScore = clamp(Math.round(baseScore + scoreBlock + scoreGap), 0, 100);
 
-  // Multiplicador de questões sugerido
-  let questionMultiplier = 1.0;
-  let suggestedQuestions = 20;
-  if (maxBoost >= 100) {
-    questionMultiplier = 2.0;
-    suggestedQuestions = 40;
-  } else if (maxBoost >= 50) {
-    questionMultiplier = 1.5;
-    suggestedQuestions = 30;
-  } else if (maxBoost >= 25 || tier === 'S') {
-    questionMultiplier = 1.25;
-    suggestedQuestions = 25;
-  } else if (tier === 'C') {
-    questionMultiplier = 0.5;
-    suggestedQuestions = 10;
-  }
+  const prevalence = tierToPrevalence(tier);
+
+  // Dosagem adaptativa de questões via Maestria Bayesiana Beta-Binomial
+  const adaptiveDosage = computeAdaptiveQuestionDosage({
+    prevalenceLevel: prevalence.level,
+    totalQuestions: totalQ,
+    correctQuestions: correctQ,
+    recentAccuracy: currentAccuracy,
+    targetAccuracy,
+    srsStability: matchedTheme?.srs_stability ?? null,
+    srsLapses: matchedTheme?.srs_lapses ?? 0,
+    isOverdue,
+    maxBoost,
+  });
+  const questionMultiplier = adaptiveDosage.questionMultiplier;
+  const suggestedQuestions = adaptiveDosage.suggestedQuestions;
 
   // Motivos legíveis (SEM % de prevalência, +% ou siglas S/A/B/C/Score!)
   const reasons: string[] = [];
@@ -1639,8 +1656,8 @@ function evaluateLessonForExams(
   if (divergenceAlert) {
     reasons.push('Importância varia entre as bancas selecionadas');
   }
-  if (totalQ > 0 && currentAccuracy !== null && currentAccuracy < 90) {
-    reasons.push(`Acerto atual ${currentAccuracy}% — meta 90%`);
+  if (totalQ > 0 && currentAccuracy !== null && currentAccuracy < targetAccuracy) {
+    reasons.push(`Acerto atual ${currentAccuracy}% — meta ${targetAccuracy}%`);
   } else if (matchedTheme && isOverdue) {
     reasons.push('Revisão atrasada no cronograma pessoal');
   }
@@ -1687,8 +1704,6 @@ function evaluateLessonForExams(
     divergenceText = highPart ? `${lowPart}, mas ${highPart}` : lowPart;
   }
 
-  const prevalence = tierToPrevalence(tier);
-
   // Fator de domínio para Índice de Prontidão (PDF sem questões = máx 0.25!)
   let masteryFactor = 0;
   if (matchedTheme && totalQ >= 5 && currentAccuracy !== null) {
@@ -1729,6 +1744,10 @@ function evaluateLessonForExams(
     examMetrics,
     questionMultiplier,
     suggestedQuestions,
+    dosageMode: adaptiveDosage.mode,
+    dosageLabel: adaptiveDosage.label,
+    dosageReason: adaptiveDosage.reason,
+    posteriorAccuracy: adaptiveDosage.posteriorAccuracy,
     reasons,
     primaryReason: reasons[0],
     isCompleted,
@@ -1775,7 +1794,16 @@ export function computeExamStrategy(input: {
   const sourceLessons = input.lessons ?? MEDCOF_SCHEDULE;
 
   const evaluated = sourceLessons.map((lesson) =>
-    evaluateLessonForExams(lesson, selectedExams, currentBlock, completedSet, themes, lessonThemeLinks, today)
+    evaluateLessonForExams(
+      lesson,
+      selectedExams,
+      currentBlock,
+      completedSet,
+      themes,
+      lessonThemeLinks,
+      today,
+      targetAccuracy
+    )
   );
 
   const readinessPercent = computeReadinessPercent(evaluated);
@@ -1784,7 +1812,16 @@ export function computeExamStrategy(input: {
   const readinessByExam = {} as Record<ExamId, number>;
   for (const examId of ALL_EXAMS) {
     const perExam = sourceLessons.map((lesson) =>
-      evaluateLessonForExams(lesson, [examId], currentBlock, completedSet, themes, lessonThemeLinks, today)
+      evaluateLessonForExams(
+        lesson,
+        [examId],
+        currentBlock,
+        completedSet,
+        themes,
+        lessonThemeLinks,
+        today,
+        targetAccuracy
+      )
     );
     readinessByExam[examId] = computeReadinessPercent(perExam);
   }
@@ -1866,7 +1903,8 @@ export function getThemeExamBadge(
   theme: StudentThemeRow,
   selectedExams: ExamId[] = ALL_EXAMS,
   lessons: MedcofLesson[] = MEDCOF_SCHEDULE,
-  lessonThemeLinks: Record<string, string> = {}
+  lessonThemeLinks: Record<string, string> = {},
+  targetAccuracy: TargetAccuracy = 90
 ): ThemeExamBadge | null {
   const matchedLesson = matchThemeToLesson(theme, lessons, lessonThemeLinks);
   if (!matchedLesson) return null;
@@ -1878,7 +1916,8 @@ export function getThemeExamBadge(
     new Set(),
     [theme],
     { [matchedLesson.id]: theme.id },
-    new Date()
+    new Date(),
+    targetAccuracy
   );
 
   return {
@@ -1893,5 +1932,10 @@ export function getThemeExamBadge(
     maxBoost: evaluated.maxBoost,
     divergenceAlert: evaluated.divergenceAlert,
     gapTo90: evaluated.gapTo90,
+    suggestedQuestions: evaluated.suggestedQuestions,
+    dosageMode: evaluated.dosageMode,
+    dosageLabel: evaluated.dosageLabel,
+    dosageReason: evaluated.dosageReason,
+    posteriorAccuracy: evaluated.posteriorAccuracy,
   };
 }

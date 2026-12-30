@@ -5,7 +5,17 @@ import { PageLayout } from '../components/PageLayout';
 import { supabase, isLocalMode } from '../supabase';
 import { useNetwork } from '../contexts/NetworkContext';
 import { useUser } from '../contexts/UserContext';
-import { calculateNextReview, previewNextIntervals } from '../lib/srs';
+import {
+  calculateNextReview,
+  computeAdaptiveQuestionDosage,
+  previewNextIntervals,
+} from '../lib/srs';
+import {
+  getThemeExamBadge,
+  loadExamStrategy,
+  resolveExamCalendar,
+} from '../lib/examIntelligence';
+import { PrevalenceBadge } from '../components/strategy/PrevalenceBadge';
 import { ModalBase } from '../components/ModalBase';
 import { useToast } from '../components/Toast';
 
@@ -15,6 +25,28 @@ interface Props {
   onHistory: () => void;
 }
 
+const getLocalDateISO = (offsetDays = 0): string => {
+  const dt = new Date();
+  dt.setHours(0, 0, 0, 0);
+  dt.setDate(dt.getDate() + offsetDays);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+const parseLocalISO = (iso: string): Date | null => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+  const parsed = new Date(`${iso}T00:00:00`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+};
+
+const formatShortDateBR = (iso: string): string => {
+  const parts = iso.split('-');
+  if (parts.length !== 3) return iso;
+  return `${parts[2]}/${parts[1]}`;
+};
+
 const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
   const { isOnline } = useNetwork();
   const { profile, refreshUserData } = useUser();
@@ -22,6 +54,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
   const [theme, setTheme] = React.useState<Theme | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [isReviewing, setIsReviewing] = React.useState(false);
+  const [reviewDate, setReviewDate] = React.useState<string>(() => getLocalDateISO(0));
   const [newQuestions, setNewQuestions] = React.useState('');
   const [newCorrect, setNewCorrect] = React.useState('');
   const [newSelfEvaluation, setNewSelfEvaluation] = React.useState<'confiante' | 'razoavel' | 'revisar' | ''>('');
@@ -30,6 +63,16 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
   const [confirmDominadoOpen, setConfirmDominadoOpen] = React.useState(false);
   const [confirmUndoOpen, setConfirmUndoOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
+
+  const strategyState = useMemo(() => loadExamStrategy(), []);
+  const targetAccuracy = strategyState.targetAccuracy;
+  const effectiveExamDate = useMemo(
+    () => resolveExamCalendar(strategyState.selectedExams).primaryExamDate || profile?.data_prova || null,
+    [strategyState.selectedExams, profile?.data_prova]
+  );
+  const todayISO = useMemo(() => getLocalDateISO(0), [isReviewing]);
+  const yesterdayISO = useMemo(() => getLocalDateISO(-1), [isReviewing]);
+  const tomorrowISO = useMemo(() => getLocalDateISO(1), [isReviewing]);
 
   const fetchHistory = async () => {
     const { data: { session } } = await supabase.auth.getSession();
@@ -86,6 +129,9 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
           lastReview: data.ultima_revisao || 'N/A',
           nextReview: data.proxima_revisao,
           srsLevel: data.srs_level,
+          srsStability: data.srs_stability ?? null,
+          srsDifficulty: data.srs_difficulty ?? null,
+          srsLapses: data.srs_lapses ?? 0,
           difficulty: data.dificuldade as 'Fácil' | 'Médio' | 'Difícil',
           retentionRate: data.taxa_acerto,
           questionsTotal: data.total_questoes,
@@ -102,13 +148,70 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
     fetchThemeDetails();
   }, [themeId]);
 
+  const themeBadge = useMemo(() => {
+    if (!theme) return null;
+    return getThemeExamBadge(
+      {
+        id: theme.id,
+        nome: theme.name,
+        especialidade: theme.specialty,
+        grande_area: theme.area,
+        total_questoes: theme.questionsTotal,
+        acertos: theme.questionsCorrect,
+        taxa_acerto: theme.accuracy,
+        dificuldade: theme.difficulty,
+        srs_level: theme.srsLevel,
+        srs_stability: theme.srsStability ?? null,
+        srs_difficulty: theme.srsDifficulty ?? null,
+        srs_lapses: theme.srsLapses ?? 0,
+        proxima_revisao: theme.nextReview,
+      },
+      strategyState.selectedExams,
+      undefined,
+      strategyState.lessonThemeLinks,
+      targetAccuracy
+    );
+  }, [theme, strategyState.selectedExams, strategyState.lessonThemeLinks, targetAccuracy]);
+
+  const prevalenceLevel = themeBadge?.prevalenceLevel ?? 'media';
+
+  const adaptiveDosage = useMemo(() => {
+    if (!theme) return null;
+    const isOverdue = Boolean(theme.nextReview && theme.nextReview < getLocalDateISO(0));
+    return computeAdaptiveQuestionDosage({
+      prevalenceLevel,
+      totalQuestions: theme.questionsTotal,
+      correctQuestions: theme.questionsCorrect,
+      recentAccuracy: theme.questionsTotal > 0 ? theme.accuracy : null,
+      targetAccuracy,
+      srsStability: theme.srsStability ?? null,
+      srsLapses: theme.srsLapses ?? 0,
+      isOverdue,
+      maxBoost: themeBadge?.maxBoost ?? 0,
+    });
+  }, [theme, prevalenceLevel, targetAccuracy, themeBadge?.maxBoost]);
+
+  const parsedReviewDate = useMemo(() => parseLocalISO(reviewDate), [reviewDate]);
+  const reviewDateError = useMemo(() => {
+    if (!reviewDate || !parsedReviewDate) return 'Selecione uma data válida para a revisão.';
+    if (reviewDate > todayISO) return 'A data da revisão não pode ser futura.';
+    return null;
+  }, [reviewDate, parsedReviewDate, todayISO]);
+
   const intervalPreviews = useMemo(() => {
     if (!theme) return null;
     return previewNextIntervals({
       currentLevel: theme.srsLevel || 0,
-      examDate: profile?.data_prova || null,
+      examDate: effectiveExamDate,
+      targetAccuracy,
+      prevalenceLevel,
+      srsStability: theme.srsStability ?? null,
+      srsDifficulty: theme.srsDifficulty ?? null,
+      srsLapses: theme.srsLapses ?? 0,
+      lastReviewDate: theme.lastReview && theme.lastReview !== 'N/A' ? theme.lastReview : null,
+      today: !reviewDateError && parsedReviewDate ? parsedReviewDate : new Date(),
     });
-  }, [theme, profile?.data_prova]);
+  }, [theme, effectiveExamDate, targetAccuracy, prevalenceLevel, reviewDateError, parsedReviewDate]);
 
   const parsedQ = parseInt(newQuestions, 10);
   const parsedC = parseInt(newCorrect, 10);
@@ -123,8 +226,65 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
             : null
       : null;
 
+  const livePreview = useMemo(() => {
+    if (
+      !theme ||
+      reviewMode !== 'questions' ||
+      reviewDateError ||
+      !parsedReviewDate ||
+      validationError ||
+      newQuestions === '' ||
+      newCorrect === '' ||
+      isNaN(parsedQ) ||
+      isNaN(parsedC) ||
+      parsedQ <= 0
+    ) {
+      return null;
+    }
+    const accuracy = Math.round((parsedC / parsedQ) * 100);
+    const srs = calculateNextReview({
+      currentLevel: theme.srsLevel || 0,
+      accuracy,
+      examDate: effectiveExamDate,
+      targetAccuracy,
+      prevalenceLevel,
+      srsStability: theme.srsStability ?? null,
+      srsDifficulty: theme.srsDifficulty ?? null,
+      srsLapses: theme.srsLapses ?? 0,
+      lastReviewDate: theme.lastReview && theme.lastReview !== 'N/A' ? theme.lastReview : null,
+      totalQuestions: parsedQ,
+      today: parsedReviewDate,
+    });
+    const nextLabel =
+      srs.nextReviewDate === todayISO
+        ? 'Hoje'
+        : srs.nextReviewDate === tomorrowISO
+          ? 'Amanhã'
+          : formatShortDateBR(srs.nextReviewDate);
+    return { accuracy, srs, nextLabel };
+  }, [
+    theme,
+    reviewMode,
+    reviewDateError,
+    parsedReviewDate,
+    validationError,
+    newQuestions,
+    newCorrect,
+    parsedQ,
+    parsedC,
+    effectiveExamDate,
+    targetAccuracy,
+    prevalenceLevel,
+    todayISO,
+    tomorrowISO,
+  ]);
+
   const handleLogReview = async () => {
     if (!theme) return;
+    if (reviewDateError || !parsedReviewDate) {
+      showToast(reviewDateError || 'Data de revisão inválida.', 'warning');
+      return;
+    }
     if (reviewMode === 'free' && !newSelfEvaluation) {
       showToast('Selecione como você se sentiu.', 'warning');
       return;
@@ -153,7 +313,15 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         currentLevel: theme.srsLevel || 0,
         evaluation: reviewMode === 'free' ? (newSelfEvaluation as 'confiante' | 'razoavel' | 'revisar') : undefined,
         accuracy: reviewMode === 'questions' ? sessionAccuracy : undefined,
-        examDate: profile?.data_prova || null,
+        examDate: effectiveExamDate,
+        targetAccuracy,
+        prevalenceLevel,
+        srsStability: theme.srsStability ?? null,
+        srsDifficulty: theme.srsDifficulty ?? null,
+        srsLapses: theme.srsLapses ?? 0,
+        lastReviewDate: theme.lastReview && theme.lastReview !== 'N/A' ? theme.lastReview : null,
+        totalQuestions: reviewMode === 'questions' ? q : undefined,
+        today: parsedReviewDate,
       });
 
       const { data: { session } } = await supabase.auth.getSession();
@@ -162,9 +330,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         return;
       }
 
-      const localDate = new Date();
-      localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
-      const todayStr = localDate.toISOString().split('T')[0];
+      const effectiveDateStr = reviewDate;
 
       const { data: pendingReviews, error: pendingError } = await supabase
         .from('reviews')
@@ -172,7 +338,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         .eq('theme_id', theme.id)
         .eq('user_id', session.user.id)
         .is('data_realizada', null)
-        .lte('data_prevista', todayStr)
+        .lte('data_prevista', todayISO)
         .order('data_prevista', { ascending: true })
         .limit(1);
 
@@ -182,7 +348,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         const { error: revUpdateError } = await supabase
           .from('reviews')
           .update({
-            data_realizada: todayStr,
+            data_realizada: effectiveDateStr,
             taxa_acerto: sessionAccuracy,
             dificuldade_resultante: srsResult.difficulty,
           })
@@ -193,8 +359,8 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         const { error: revInsertError } = await supabase.from('reviews').insert({
           theme_id: theme.id,
           user_id: session.user.id,
-          data_prevista: todayStr,
-          data_realizada: todayStr,
+          data_prevista: theme.nextReview || effectiveDateStr,
+          data_realizada: effectiveDateStr,
           taxa_acerto: sessionAccuracy,
           dificuldade_resultante: srsResult.difficulty,
         });
@@ -224,10 +390,13 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         total_questoes: newTotal,
         acertos: newCorrectTotal,
         taxa_acerto: newRate,
-        ultima_revisao: todayStr,
+        ultima_revisao: effectiveDateStr,
         proxima_revisao: srsResult.nextReviewDate,
         dificuldade: srsResult.difficulty,
         srs_level: srsResult.nextLevel,
+        srs_stability: srsResult.stability,
+        srs_difficulty: srsResult.fsrsDifficulty,
+        srs_lapses: srsResult.lapses,
         study_mode: reviewMode,
       };
 
@@ -244,6 +413,16 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         const fallbackPayload = { ...updatePayload };
         delete fallbackPayload.study_mode;
         delete fallbackPayload.self_evaluation;
+        if (
+          typeof updateError.message === 'string' &&
+          (updateError.message.includes('srs_stability') ||
+            updateError.message.includes('srs_difficulty') ||
+            updateError.message.includes('srs_lapses'))
+        ) {
+          delete fallbackPayload.srs_stability;
+          delete fallbackPayload.srs_difficulty;
+          delete fallbackPayload.srs_lapses;
+        }
         const { error: fallbackError } = await supabase
           .from('themes')
           .update(fallbackPayload)
@@ -263,7 +442,9 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
       await refreshUserData();
       setIsReviewing(false);
       showToast(
-        `Revisão salva! Próxima em ${srsResult.intervalDays}d${srsResult.cappedByExam ? ' (ajustada à prova)' : ''}.`,
+        srsResult.isLapse
+          ? `Revisão salva! Reforço rápido agendado para ${srsResult.intervalDays}d.`
+          : `Revisão salva! Próxima em ${srsResult.intervalDays}d${srsResult.cappedByExam ? ' (ajustada à prova)' : ''}.`,
         'success'
       );
       onNavigate(View.DASHBOARD);
@@ -283,32 +464,50 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         return;
       }
 
-      const localDate = new Date();
-      localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
-      const todayStr = localDate.toISOString().split('T')[0];
-
-      const nextDateObj = new Date();
-      nextDateObj.setDate(nextDateObj.getDate() + 180);
-      nextDateObj.setMinutes(nextDateObj.getMinutes() - nextDateObj.getTimezoneOffset());
-      let nextReviewDate = nextDateObj.toISOString().split('T')[0];
+      const todayStr = getLocalDateISO(0);
+      let nextReviewDate = getLocalDateISO(180);
 
       // Respeita data da prova se for anterior a 180 dias
-      if (profile?.data_prova && profile.data_prova > todayStr && profile.data_prova < nextReviewDate) {
-        nextReviewDate = profile.data_prova;
+      if (effectiveExamDate && effectiveExamDate > todayStr && effectiveExamDate < nextReviewDate) {
+        nextReviewDate = effectiveExamDate;
       }
+
+      const dominatePayload: any = {
+        dificuldade: 'Fácil',
+        srs_level: 5,
+        srs_stability: 180,
+        srs_difficulty: 2.0,
+        srs_lapses: 0,
+        ultima_revisao: todayStr,
+        proxima_revisao: nextReviewDate,
+      };
 
       const { error: themeError } = await supabase
         .from('themes')
-        .update({
-          dificuldade: 'Fácil',
-          srs_level: 5,
-          ultima_revisao: todayStr,
-          proxima_revisao: nextReviewDate,
-        })
+        .update(dominatePayload)
         .eq('id', theme.id)
         .eq('user_id', session.user.id);
 
-      if (themeError) throw themeError;
+      if (themeError) {
+        if (
+          typeof themeError.message === 'string' &&
+          (themeError.message.includes('srs_stability') ||
+            themeError.message.includes('srs_difficulty') ||
+            themeError.message.includes('srs_lapses'))
+        ) {
+          delete dominatePayload.srs_stability;
+          delete dominatePayload.srs_difficulty;
+          delete dominatePayload.srs_lapses;
+          const { error: retryErr } = await supabase
+            .from('themes')
+            .update(dominatePayload)
+            .eq('id', theme.id)
+            .eq('user_id', session.user.id);
+          if (retryErr) throw retryErr;
+        } else {
+          throw themeError;
+        }
+      }
 
       const { error: prefsSyncError } = await supabase
         .from('user_preferences')
@@ -355,20 +554,41 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         ? new Date(secondLastReview.created_at).toISOString().split('T')[0]
         : null;
 
+      const undoPayload: any = {
+        total_questoes: prevTotal,
+        acertos: prevCorrect,
+        taxa_acerto: prevRate,
+        srs_level: prevSrs,
+        srs_stability: null,
+        srs_difficulty: null,
+        dificuldade: prevDifficulty,
+        proxima_revisao: todayISO,
+        ultima_revisao: prevLastReviewDate,
+      };
+
       const { error: themeUpdateError } = await supabase
         .from('themes')
-        .update({
-          total_questoes: prevTotal,
-          acertos: prevCorrect,
-          taxa_acerto: prevRate,
-          srs_level: prevSrs,
-          dificuldade: prevDifficulty,
-          proxima_revisao: todayISO,
-          ultima_revisao: prevLastReviewDate,
-        })
+        .update(undoPayload)
         .eq('id', theme.id)
         .eq('user_id', session.user.id);
-      if (themeUpdateError) throw themeUpdateError;
+      if (themeUpdateError) {
+        if (
+          typeof themeUpdateError.message === 'string' &&
+          (themeUpdateError.message.includes('srs_stability') ||
+            themeUpdateError.message.includes('srs_difficulty'))
+        ) {
+          delete undoPayload.srs_stability;
+          delete undoPayload.srs_difficulty;
+          const { error: retryErr } = await supabase
+            .from('themes')
+            .update(undoPayload)
+            .eq('id', theme.id)
+            .eq('user_id', session.user.id);
+          if (retryErr) throw retryErr;
+        } else {
+          throw themeUpdateError;
+        }
+      }
 
       const { data: latestCompletedReview, error: fetchReviewError } = await supabase
         .from('reviews')
@@ -560,6 +780,39 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
               )}
             </div>
 
+            {adaptiveDosage && (
+              <div className="rounded-2xl bg-[#FFF1F2]/60 dark:bg-[#300809]/40 border border-primary/25 p-5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-primary-dark dark:text-primary-light">
+                      Próxima Bateria Recomendada (FSRS + Bayes)
+                    </span>
+                    {themeBadge && (
+                      <PrevalenceBadge
+                        level={themeBadge.prevalenceLevel}
+                        label={themeBadge.prevalenceLabel}
+                        short
+                      />
+                    )}
+                  </div>
+                  {theme.srsStability ? (
+                    <span className="text-[11px] font-semibold text-ink-secondary dark:text-text-secondary tabular-nums">
+                      Estabilidade: {Math.round(theme.srsStability)}d
+                    </span>
+                  ) : null}
+                </div>
+                <p className="font-display text-lg font-extrabold text-ink dark:text-[#F5F5F7] tabular-nums">
+                  {adaptiveDosage.suggestedQuestions} questões{' '}
+                  <span className="text-xs font-bold text-primary-dark dark:text-primary-light">
+                    • {adaptiveDosage.label}
+                  </span>
+                </p>
+                <p className="text-xs text-ink-secondary dark:text-text-secondary leading-relaxed">
+                  {adaptiveDosage.reason}
+                </p>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3">
               <button
                 type="button"
@@ -569,6 +822,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
                     return;
                   }
                   setReviewMode(theme.studyMode || 'questions');
+                  setReviewDate(getLocalDateISO(0));
                   setNewQuestions('');
                   setNewCorrect('');
                   setNewSelfEvaluation('');
@@ -636,6 +890,17 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
       {/* Modal Registrar Revisão */}
       <ModalBase isOpen={isReviewing} onClose={() => setIsReviewing(false)} title="Como foi a revisão?">
         <div className="p-6 space-y-4">
+          {adaptiveDosage && (
+            <div className="rounded-xl p-3 bg-[#FFF1F2]/70 dark:bg-[#300809]/60 border border-primary/25 space-y-1">
+              <p className="text-xs font-bold text-primary-dark dark:text-primary-light tabular-nums">
+                Meta sugerida: {adaptiveDosage.suggestedQuestions} questões • {adaptiveDosage.label}
+              </p>
+              <p className="text-[11px] text-ink-secondary dark:text-text-secondary leading-snug">
+                {adaptiveDosage.reason}
+              </p>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
             <button
               type="button"
@@ -651,6 +916,53 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
             >
               Estudo Livre
             </button>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="detail-review-date" className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                Data da revisão
+              </label>
+              <div role="group" aria-label="Atalhos de data" className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-pressed={reviewDate === todayISO}
+                  onClick={() => setReviewDate(todayISO)}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition-colors ${
+                    reviewDate === todayISO
+                      ? 'bg-primary text-white border-primary'
+                      : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  Hoje
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={reviewDate === yesterdayISO}
+                  onClick={() => setReviewDate(yesterdayISO)}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition-colors ${
+                    reviewDate === yesterdayISO
+                      ? 'bg-primary text-white border-primary'
+                      : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  Ontem
+                </button>
+              </div>
+            </div>
+            <input
+              id="detail-review-date"
+              type="date"
+              max={todayISO}
+              value={reviewDate}
+              onChange={(e) => setReviewDate(e.target.value)}
+              className="w-full h-11 px-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:border-primary outline-none text-sm font-semibold tabular-nums"
+            />
+            {reviewDateError && (
+              <p role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400">
+                {reviewDateError}
+              </p>
+            )}
           </div>
 
           {reviewMode === 'free' ? (
@@ -686,7 +998,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
                   className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 outline-none focus:border-primary font-bold"
                   value={newQuestions}
                   onChange={(e) => setNewQuestions(e.target.value)}
-                  placeholder="Ex: 10"
+                  placeholder={`Ex: ${adaptiveDosage?.suggestedQuestions ?? 20}`}
                 />
               </div>
               <div>
@@ -699,13 +1011,31 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
                   className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 outline-none focus:border-emerald-500 font-bold text-emerald-600"
                   value={newCorrect}
                   onChange={(e) => setNewCorrect(e.target.value)}
-                  placeholder="Ex: 8"
+                  placeholder={`Ex: ${Math.round((adaptiveDosage?.suggestedQuestions ?? 20) * (targetAccuracy / 100))}`}
                 />
               </div>
               {validationError && (
                 <p role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400">
                   {validationError}
                 </p>
+              )}
+              {livePreview && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+                  <div>
+                    <span className="text-slate-500 dark:text-slate-400">Acurácia: </span>
+                    <strong className={livePreview.accuracy >= targetAccuracy ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                      {livePreview.accuracy}%
+                    </strong>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-slate-500 dark:text-slate-400 block">Próxima revisão (FSRS)</span>
+                    <strong className={livePreview.srs.isLapse ? 'text-red-600 dark:text-red-400' : 'text-ink dark:text-[#F5F5F7]'}>
+                      {livePreview.srs.isLapse
+                        ? `Reforço rápido em +${livePreview.srs.intervalDays}d`
+                        : `${livePreview.nextLabel} (+${livePreview.srs.intervalDays}d • ${livePreview.srs.difficulty})`}
+                    </strong>
+                  </div>
+                </div>
               )}
             </div>
           )}
@@ -721,7 +1051,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
             <button
               type="button"
               onClick={handleLogReview}
-              disabled={saving || Boolean(validationError)}
+              disabled={saving || Boolean(validationError) || Boolean(reviewDateError)}
               className="flex-1 py-3 bg-primary text-white font-bold rounded-xl shadow-lg shadow-primary/20 hover:bg-primary-dark transition-colors disabled:opacity-50"
             >
               {saving ? 'Salvando...' : 'Salvar'}

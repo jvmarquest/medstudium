@@ -16,6 +16,8 @@ import { notifyLocalDiskChange } from './localDiskSync.ts';
 import { emitStudyMutation } from './studySyncBus.ts';
 import {
   calculateNextReview,
+  computeAdaptiveQuestionDosage,
+  type AdaptiveDosageMode,
   type CalculateNextReviewResult,
   type SelfEvaluation,
 } from './srs.ts';
@@ -39,6 +41,13 @@ export interface DailyDueReviewItem {
   prevalenceShortLabel: string | null;
   gapToTarget: number | null;
   divergenceAlert: boolean;
+  suggestedQuestions: number;
+  dosageMode: AdaptiveDosageMode;
+  dosageLabel: string;
+  dosageReason: string;
+  srsStability: number | null;
+  srsDifficulty: number | null;
+  srsLapses: number;
 }
 
 export type DailyPrimaryAction =
@@ -331,11 +340,37 @@ export function buildDailyStudyMission(
       theme,
       strategyState.selectedExams,
       undefined,
-      strategyState.lessonThemeLinks
+      strategyState.lessonThemeLinks,
+      targetAccuracy
     );
 
     const gapToTarget =
       totalQ > 0 && accuracy !== null ? Math.max(0, targetAccuracy - accuracy) : null;
+
+    const srsStability =
+      typeof theme.srs_stability === 'number' && Number.isFinite(theme.srs_stability) && theme.srs_stability > 0
+        ? theme.srs_stability
+        : null;
+    const srsDifficulty =
+      typeof theme.srs_difficulty === 'number' && Number.isFinite(theme.srs_difficulty)
+        ? theme.srs_difficulty
+        : null;
+    const srsLapses =
+      typeof theme.srs_lapses === 'number' && Number.isFinite(theme.srs_lapses) && theme.srs_lapses > 0
+        ? Math.floor(theme.srs_lapses)
+        : 0;
+
+    const adaptiveDosage = computeAdaptiveQuestionDosage({
+      prevalenceLevel: badge?.prevalenceLevel ?? 'media',
+      totalQuestions: totalQ,
+      correctQuestions: correctQ,
+      recentAccuracy: accuracy,
+      targetAccuracy,
+      srsStability,
+      srsLapses,
+      isOverdue: daysDiff > 0,
+      maxBoost: badge?.maxBoost ?? 0,
+    });
 
     dueReviews.push({
       theme,
@@ -354,6 +389,13 @@ export function buildDailyStudyMission(
       prevalenceShortLabel: badge?.prevalenceShortLabel ?? null,
       gapToTarget,
       divergenceAlert: badge?.divergenceAlert ?? false,
+      suggestedQuestions: adaptiveDosage.suggestedQuestions,
+      dosageMode: adaptiveDosage.mode,
+      dosageLabel: adaptiveDosage.label,
+      dosageReason: adaptiveDosage.reason,
+      srsStability,
+      srsDifficulty,
+      srsLapses,
     });
   }
 
@@ -491,6 +533,8 @@ export async function completeGuidedLessonStudy(
     accuracy: studyMode === 'questions' ? accuracy : undefined,
     examDate: input.examDate,
     targetAccuracy,
+    prevalenceLevel: lesson.prevalenceLevel,
+    totalQuestions: studyMode === 'questions' ? totalQ : undefined,
     today: startOfLocalDay(todayDate),
   });
 
@@ -514,6 +558,9 @@ export async function completeGuidedLessonStudy(
     dificuldade: srsResult.difficulty,
     proxima_revisao: srsResult.nextReviewDate,
     srs_level: srsResult.nextLevel,
+    srs_stability: srsResult.stability,
+    srs_difficulty: srsResult.fsrsDifficulty,
+    srs_lapses: srsResult.lapses,
   };
 
   if (studyMode === 'free') {
@@ -533,13 +580,25 @@ export async function completeGuidedLessonStudy(
     typeof themeError.message === 'string' &&
     (themeError.message.includes('study_mode') ||
       themeError.message.includes('self_evaluation') ||
-      themeError.message.includes('ultima_revisao'))
+      themeError.message.includes('ultima_revisao') ||
+      themeError.message.includes('srs_stability') ||
+      themeError.message.includes('srs_difficulty') ||
+      themeError.message.includes('srs_lapses'))
   ) {
     const fallbackTheme = { ...dbTheme };
     delete fallbackTheme.study_mode;
     delete fallbackTheme.self_evaluation;
     if (themeError.message.includes('ultima_revisao')) {
       delete fallbackTheme.ultima_revisao;
+    }
+    if (
+      themeError.message.includes('srs_stability') ||
+      themeError.message.includes('srs_difficulty') ||
+      themeError.message.includes('srs_lapses')
+    ) {
+      delete fallbackTheme.srs_stability;
+      delete fallbackTheme.srs_difficulty;
+      delete fallbackTheme.srs_lapses;
     }
     const retry = await dbClient.from('themes').insert(fallbackTheme).select().single();
     themeData = retry.data;

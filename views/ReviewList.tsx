@@ -4,10 +4,16 @@ import { Navbar, Header } from '../components/Layout';
 import { PageLayout } from '../components/PageLayout';
 import { supabase } from '../supabase';
 import { useUser } from '../contexts/UserContext';
-import { calculateNextReview, previewNextIntervals } from '../lib/srs';
+import {
+  calculateNextReview,
+  computeAdaptiveQuestionDosage,
+  previewNextIntervals,
+  type AdaptiveDosageResult,
+} from '../lib/srs';
 import {
   getThemeExamBadge,
   loadExamStrategy,
+  resolveExamCalendar,
   type EvaluatedLesson,
   type StudentThemeRow,
 } from '../lib/examIntelligence';
@@ -26,6 +32,28 @@ interface Props {
   onNavigate: (view: View, themeId?: string) => void;
   onHistory: () => void;
 }
+
+const getLocalDateISO = (offsetDays = 0): string => {
+  const dt = new Date();
+  dt.setHours(0, 0, 0, 0);
+  dt.setDate(dt.getDate() + offsetDays);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+const parseLocalISO = (iso: string): Date | null => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+  const parsed = new Date(`${iso}T00:00:00`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+};
+
+const formatShortDateBR = (iso: string): string => {
+  const parts = iso.split('-');
+  if (parts.length !== 3) return iso;
+  return `${parts[2]}/${parts[1]}`;
+};
 
 const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
   const { profile, session, dataVersion, refreshUserData } = useUser();
@@ -46,12 +74,22 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
   // Review Modal State (for existing SRS themes)
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
   const [activeTheme, setActiveTheme] = useState<Theme | null>(null);
+  const [activeThemeDosage, setActiveThemeDosage] = useState<AdaptiveDosageResult | null>(null);
+  const [activeThemePrevalence, setActiveThemePrevalence] = useState<'alta' | 'media' | 'baixa' | 'irrelevante'>('media');
+  const [reviewDate, setReviewDate] = useState<string>(() => getLocalDateISO(0));
   const [reviewForm, setReviewForm] = useState({ questions: '', correct: '' });
   const [selfEvaluation, setSelfEvaluation] = useState<'confiante' | 'razoavel' | 'revisar' | ''>('');
   const [reviewMode, setReviewMode] = useState<'questions' | 'free'>('questions');
   const [saving, setSaving] = useState(false);
 
   const targetAccuracy = strategyState.targetAccuracy;
+  const effectiveExamDate = useMemo(
+    () => resolveExamCalendar(strategyState.selectedExams).primaryExamDate || profile?.data_prova || null,
+    [strategyState.selectedExams, profile?.data_prova]
+  );
+  const todayISO = useMemo(() => getLocalDateISO(0), [reviewModalOpen]);
+  const yesterdayISO = useMemo(() => getLocalDateISO(-1), [reviewModalOpen]);
+  const tomorrowISO = useMemo(() => getLocalDateISO(1), [reviewModalOpen]);
 
   const updateGreeting = () => {
     const hour = new Date().getHours();
@@ -64,13 +102,8 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
     const { data: { session: activeSession } } = await supabase.auth.getSession();
     if (!activeSession) return;
 
-    const localDate = new Date();
-    localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
-    const todayStr = localDate.toISOString().split('T')[0];
-
-    const tomorrowDate = new Date(localDate);
-    tomorrowDate.setDate(tomorrowDate.getDate() + 1);
-    const tomorrowStr = tomorrowDate.toISOString().split('T')[0];
+    const todayStr = getLocalDateISO(0);
+    const tomorrowStr = getLocalDateISO(1);
 
     const { data: allThemesData, error: themesError } = await supabase
       .from('themes')
@@ -106,6 +139,9 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
       lastReview: t.ultima_revisao || null,
       nextReview: t.proxima_revisao,
       srsLevel: t.srs_level || 0,
+      srsStability: t.srs_stability ?? null,
+      srsDifficulty: t.srs_difficulty ?? null,
+      srsLapses: t.srs_lapses ?? 0,
       difficulty: t.dificuldade as 'Fácil' | 'Médio' | 'Difícil',
       retentionRate: t.taxa_acerto,
       questionsTotal: t.total_questoes,
@@ -190,22 +226,42 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
     showToast('Trocada por outra aula prioritária hoje.', 'info');
   };
 
-  const openReviewModal = (theme: Theme) => {
+  const openReviewModal = (
+    theme: Theme,
+    dosage?: AdaptiveDosageResult,
+    prevalenceLevel?: 'alta' | 'media' | 'baixa' | 'irrelevante'
+  ) => {
     setActiveTheme(theme);
+    setActiveThemeDosage(dosage ?? null);
+    setActiveThemePrevalence(prevalenceLevel ?? 'media');
+    setReviewDate(getLocalDateISO(0));
     setReviewForm({ questions: '', correct: '' });
     setSelfEvaluation('');
     setReviewMode(theme.studyMode || 'questions');
     setReviewModalOpen(true);
   };
 
+  const parsedReviewDate = useMemo(() => parseLocalISO(reviewDate), [reviewDate]);
+  const reviewDateError = useMemo(() => {
+    if (!reviewDate || !parsedReviewDate) return 'Selecione uma data válida para a revisão.';
+    if (reviewDate > todayISO) return 'A data da revisão não pode ser futura.';
+    return null;
+  }, [reviewDate, parsedReviewDate, todayISO]);
+
   const intervalPreviews = useMemo(() => {
     if (!activeTheme) return null;
     return previewNextIntervals({
       currentLevel: activeTheme.srsLevel || 0,
-      examDate: profile?.data_prova || null,
+      examDate: effectiveExamDate,
       targetAccuracy,
+      prevalenceLevel: activeThemePrevalence,
+      srsStability: activeTheme.srsStability ?? null,
+      srsDifficulty: activeTheme.srsDifficulty ?? null,
+      srsLapses: activeTheme.srsLapses ?? 0,
+      lastReviewDate: activeTheme.lastReview || null,
+      today: !reviewDateError && parsedReviewDate ? parsedReviewDate : new Date(),
     });
-  }, [activeTheme, profile?.data_prova, targetAccuracy]);
+  }, [activeTheme, effectiveExamDate, targetAccuracy, activeThemePrevalence, reviewDateError, parsedReviewDate]);
 
   const parsedQuestions = parseInt(reviewForm.questions, 10);
   const parsedCorrect = parseInt(reviewForm.correct, 10);
@@ -220,13 +276,58 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
             : null
       : null;
 
-  const liveAccuracy =
-    reviewMode === 'questions' &&
-    !questionsError &&
-    reviewForm.questions !== '' &&
-    reviewForm.correct !== ''
-      ? Math.round((parsedCorrect / parsedQuestions) * 100)
-      : null;
+  const livePreview = useMemo(() => {
+    if (
+      !activeTheme ||
+      reviewMode !== 'questions' ||
+      reviewDateError ||
+      !parsedReviewDate ||
+      questionsError ||
+      reviewForm.questions === '' ||
+      reviewForm.correct === '' ||
+      isNaN(parsedQuestions) ||
+      isNaN(parsedCorrect) ||
+      parsedQuestions <= 0
+    ) {
+      return null;
+    }
+    const accuracy = Math.round((parsedCorrect / parsedQuestions) * 100);
+    const srs = calculateNextReview({
+      currentLevel: activeTheme.srsLevel || 0,
+      accuracy,
+      examDate: effectiveExamDate,
+      targetAccuracy,
+      prevalenceLevel: activeThemePrevalence,
+      srsStability: activeTheme.srsStability ?? null,
+      srsDifficulty: activeTheme.srsDifficulty ?? null,
+      srsLapses: activeTheme.srsLapses ?? 0,
+      lastReviewDate: activeTheme.lastReview || null,
+      totalQuestions: parsedQuestions,
+      today: parsedReviewDate,
+    });
+    const nextLabel =
+      srs.nextReviewDate === todayISO
+        ? 'Hoje'
+        : srs.nextReviewDate === tomorrowISO
+          ? 'Amanhã'
+          : formatShortDateBR(srs.nextReviewDate);
+    return { accuracy, srs, nextLabel };
+  }, [
+    activeTheme,
+    reviewMode,
+    reviewDateError,
+    parsedReviewDate,
+    questionsError,
+    reviewForm.questions,
+    reviewForm.correct,
+    parsedQuestions,
+    parsedCorrect,
+    effectiveExamDate,
+    targetAccuracy,
+    activeThemePrevalence,
+    todayISO,
+    tomorrowISO,
+  ]);
 
   const handleSaveReview = async () => {
     if (!activeTheme) return;
@@ -234,6 +335,11 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
     const userId = session?.user?.id;
     if (!userId) {
       showToast('Sessão expirada. Faça login novamente.', 'error');
+      return;
+    }
+
+    if (reviewDateError || !parsedReviewDate) {
+      showToast(reviewDateError || 'Data de revisão inválida.', 'warning');
       return;
     }
 
@@ -267,13 +373,18 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
         currentLevel: activeTheme.srsLevel || 0,
         evaluation: reviewMode === 'free' ? (selfEvaluation as 'confiante' | 'razoavel' | 'revisar') : undefined,
         accuracy: reviewMode === 'questions' ? accuracy : undefined,
-        examDate: profile?.data_prova || null,
+        examDate: effectiveExamDate,
         targetAccuracy,
+        prevalenceLevel: activeThemePrevalence,
+        srsStability: activeTheme.srsStability ?? null,
+        srsDifficulty: activeTheme.srsDifficulty ?? null,
+        srsLapses: activeTheme.srsLapses ?? 0,
+        lastReviewDate: activeTheme.lastReview || null,
+        totalQuestions: reviewMode === 'questions' ? q : undefined,
+        today: parsedReviewDate,
       });
 
-      const localDate = new Date();
-      localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
-      const todayStr = localDate.toISOString().split('T')[0];
+      const effectiveReviewDateStr = reviewDate;
 
       const { data: pendingReviews, error: pendingError } = await supabase
         .from('reviews')
@@ -281,7 +392,7 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
         .eq('theme_id', activeTheme.id)
         .eq('user_id', userId)
         .is('data_realizada', null)
-        .lte('data_prevista', todayStr)
+        .lte('data_prevista', todayISO)
         .order('data_prevista', { ascending: true })
         .limit(1);
 
@@ -291,7 +402,7 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
         const { error: revUpdateError } = await supabase
           .from('reviews')
           .update({
-            data_realizada: todayStr,
+            data_realizada: effectiveReviewDateStr,
             taxa_acerto: accuracy,
             dificuldade_resultante: srsResult.difficulty,
           })
@@ -302,8 +413,8 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
         const { error: revInsertError } = await supabase.from('reviews').insert({
           theme_id: activeTheme.id,
           user_id: userId,
-          data_prevista: activeTheme.nextReview || todayStr,
-          data_realizada: todayStr,
+          data_prevista: activeTheme.nextReview || effectiveReviewDateStr,
+          data_realizada: effectiveReviewDateStr,
           taxa_acerto: accuracy,
           dificuldade_resultante: srsResult.difficulty,
         });
@@ -330,9 +441,12 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
             : 0;
 
       const updatePayload: any = {
-        ultima_revisao: todayStr,
+        ultima_revisao: effectiveReviewDateStr,
         proxima_revisao: srsResult.nextReviewDate,
         srs_level: srsResult.nextLevel,
+        srs_stability: srsResult.stability,
+        srs_difficulty: srsResult.fsrsDifficulty,
+        srs_lapses: srsResult.lapses,
         taxa_acerto: newAccuracy,
         total_questoes: newTotal,
         acertos: newCorrect,
@@ -350,6 +464,16 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
         const fallbackPayload = { ...updatePayload };
         delete fallbackPayload.study_mode;
         delete fallbackPayload.self_evaluation;
+        if (
+          typeof updateError.message === 'string' &&
+          (updateError.message.includes('srs_stability') ||
+            updateError.message.includes('srs_difficulty') ||
+            updateError.message.includes('srs_lapses'))
+        ) {
+          delete fallbackPayload.srs_stability;
+          delete fallbackPayload.srs_difficulty;
+          delete fallbackPayload.srs_lapses;
+        }
         const { error: fallbackError } = await supabase
           .from('themes')
           .update(fallbackPayload)
@@ -368,7 +492,9 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
 
       setReviewModalOpen(false);
       showToast(
-        `Revisão registrada! Próxima em ${srsResult.intervalDays}d${srsResult.cappedByExam ? ' (ajustada à prova)' : ''}.`,
+        srsResult.isLapse
+          ? `Revisão salva! Reforço rápido agendado para ${srsResult.intervalDays}d.`
+          : `Revisão registrada! Próxima em ${srsResult.intervalDays}d${srsResult.cappedByExam ? ' (ajustada à prova)' : ''}.`,
         'success'
       );
       await refreshUserData();
@@ -571,12 +697,29 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
                     taxa_acerto: theme.accuracy,
                     dificuldade: theme.difficulty,
                     srs_level: theme.srsLevel,
+                    srs_stability: theme.srsStability ?? null,
+                    srs_difficulty: theme.srsDifficulty ?? null,
+                    srs_lapses: theme.srsLapses ?? 0,
                     proxima_revisao: theme.nextReview,
                   },
                   strategyState.selectedExams,
                   undefined,
-                  strategyState.lessonThemeLinks
+                  strategyState.lessonThemeLinks,
+                  targetAccuracy
                 );
+                const prevalenceLevel = badge?.prevalenceLevel ?? 'media';
+                const isOverdueCard = Boolean(theme.nextReview && theme.nextReview < todayISO);
+                const adaptiveDosage = computeAdaptiveQuestionDosage({
+                  prevalenceLevel,
+                  totalQuestions: theme.questionsTotal,
+                  correctQuestions: theme.questionsCorrect,
+                  recentAccuracy: theme.questionsTotal > 0 ? theme.accuracy : null,
+                  targetAccuracy,
+                  srsStability: theme.srsStability ?? null,
+                  srsLapses: theme.srsLapses ?? 0,
+                  isOverdue: isOverdueCard,
+                  maxBoost: badge?.maxBoost ?? 0,
+                });
                 const gapToMeta =
                   theme.questionsTotal > 0 ? Math.max(0, targetAccuracy - theme.accuracy) : null;
 
@@ -602,10 +745,20 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
                               short
                             />
                           )}
+                          {!(theme as any).isReviewed && (
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-[#FFF1F2] dark:bg-[#300809] text-primary-dark dark:text-primary-light tabular-nums">
+                              Meta: {adaptiveDosage.suggestedQuestions} q • {adaptiveDosage.label}
+                            </span>
+                          )}
                         </div>
                         <p className="text-ink-secondary dark:text-text-muted-dark text-[11px] font-bold uppercase tracking-wider">{theme.specialty}</p>
                       </div>
                       <h3 className="font-display text-ink dark:text-[#F5F5F7] text-lg font-bold leading-tight">{theme.name}</h3>
+                      {!(theme as any).isReviewed && (
+                        <p className="text-xs text-ink-secondary dark:text-text-muted-dark leading-snug mt-0.5">
+                          {adaptiveDosage.reason}
+                        </p>
+                      )}
                       {gapToMeta !== null && (
                         <p className={`text-xs font-semibold tabular-nums mt-1 ${gapToMeta === 0 ? 'text-[#047857] dark:text-[#34D399]' : 'text-[#B45309] dark:text-[#FBBF24]'}`}>
                           {gapToMeta === 0
@@ -645,11 +798,11 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
                       ) : (
                         <button
                           type="button"
-                          onClick={() => openReviewModal(theme)}
+                          onClick={() => openReviewModal(theme, adaptiveDosage, prevalenceLevel)}
                           className="w-full h-11 rounded-xl bg-primary hover:bg-primary-dark text-white font-display font-bold text-sm shadow-glow-primary transition-colors flex items-center justify-center gap-2"
                         >
                           <span className="material-symbols-outlined text-[20px]" aria-hidden="true">play_circle</span>
-                          Revisar Tema
+                          Revisar Tema ({adaptiveDosage.suggestedQuestions} q)
                         </button>
                       )}
                     </div>
@@ -716,8 +869,19 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
           {activeTheme && (
             <div className="p-6 space-y-4">
               <p className="text-xs text-ink-secondary dark:text-text-muted-dark uppercase tracking-wide font-semibold">
-                Registro de Desempenho • Meta {targetAccuracy}%
+                Registro de Desempenho (FSRS-5) • Meta {targetAccuracy}%
               </p>
+
+              {activeThemeDosage && (
+                <div className="rounded-xl p-3 bg-[#FFF1F2]/70 dark:bg-[#300809]/60 border border-primary/25 space-y-1">
+                  <p className="text-xs font-bold text-primary-dark dark:text-primary-light tabular-nums">
+                    Meta sugerida: {activeThemeDosage.suggestedQuestions} questões • {activeThemeDosage.label}
+                  </p>
+                  <p className="text-[11px] text-ink-secondary dark:text-text-secondary leading-snug">
+                    {activeThemeDosage.reason}
+                  </p>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-1 p-1 bg-surface-subtle dark:bg-surface-dark rounded-xl">
                 <button
@@ -734,6 +898,53 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
                 >
                   Estudo Livre
                 </button>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="review-date" className="text-xs font-bold text-ink-secondary dark:text-text-secondary">
+                    Data da revisão
+                  </label>
+                  <div role="group" aria-label="Atalhos de data" className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-pressed={reviewDate === todayISO}
+                      onClick={() => setReviewDate(todayISO)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition-colors ${
+                        reviewDate === todayISO
+                          ? 'bg-primary text-white border-primary'
+                          : 'bg-surface-subtle dark:bg-surface-dark text-ink-secondary dark:text-text-secondary border-border-light dark:border-border-dark'
+                      }`}
+                    >
+                      Hoje
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={reviewDate === yesterdayISO}
+                      onClick={() => setReviewDate(yesterdayISO)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition-colors ${
+                        reviewDate === yesterdayISO
+                          ? 'bg-primary text-white border-primary'
+                          : 'bg-surface-subtle dark:bg-surface-dark text-ink-secondary dark:text-text-secondary border-border-light dark:border-border-dark'
+                      }`}
+                    >
+                      Ontem
+                    </button>
+                  </div>
+                </div>
+                <input
+                  id="review-date"
+                  type="date"
+                  max={todayISO}
+                  value={reviewDate}
+                  onChange={(e) => setReviewDate(e.target.value)}
+                  className="w-full h-11 px-3 rounded-xl bg-surface-subtle dark:bg-surface-dark border border-border-light dark:border-border-dark focus:border-primary outline-none text-sm font-semibold tabular-nums"
+                />
+                {reviewDateError && (
+                  <p role="alert" className="text-xs font-semibold text-primary-dark dark:text-primary-light">
+                    {reviewDateError}
+                  </p>
+                )}
               </div>
 
               {reviewMode === 'free' ? (
@@ -773,7 +984,7 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
                       className="w-full bg-surface-subtle dark:bg-surface-dark border border-border-light dark:border-border-dark rounded-xl p-3 outline-none focus:border-primary font-bold text-lg tabular-nums"
                       value={reviewForm.questions}
                       onChange={(e) => setReviewForm({ ...reviewForm, questions: e.target.value })}
-                      placeholder="Ex: 10"
+                      placeholder={`Ex: ${activeThemeDosage?.suggestedQuestions ?? 20}`}
                     />
                   </div>
                   <div>
@@ -788,16 +999,28 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
                       className="w-full bg-surface-subtle dark:bg-surface-dark border border-border-light dark:border-border-dark rounded-xl p-3 outline-none focus:border-[#059669] font-bold text-lg text-[#047857] dark:text-[#34D399] tabular-nums"
                       value={reviewForm.correct}
                       onChange={(e) => setReviewForm({ ...reviewForm, correct: e.target.value })}
-                      placeholder="Ex: 8"
+                      placeholder={`Ex: ${Math.round((activeThemeDosage?.suggestedQuestions ?? 20) * (targetAccuracy / 100))}`}
                     />
                   </div>
                   {questionsError && (
                     <p role="alert" className="text-xs font-semibold text-primary-dark dark:text-primary-light">{questionsError}</p>
                   )}
-                  {liveAccuracy !== null && (
-                    <div className="p-2.5 rounded-lg bg-surface-subtle dark:bg-surface-dark flex items-center justify-between text-xs tabular-nums">
-                      <span className="text-ink-secondary dark:text-text-secondary font-medium">Acurácia prevista:</span>
-                      <span className="font-extrabold text-primary-dark dark:text-primary-light">{liveAccuracy}%</span>
+                  {livePreview && (
+                    <div className="p-3 rounded-xl bg-surface-subtle dark:bg-surface-dark border border-border-light dark:border-border-dark flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+                      <div>
+                        <span className="text-ink-secondary dark:text-text-secondary">Acurácia da sessão: </span>
+                        <strong className={livePreview.accuracy >= targetAccuracy ? 'text-[#047857] dark:text-[#34D399]' : 'text-primary-dark dark:text-primary-light'}>
+                          {livePreview.accuracy}%
+                        </strong>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-ink-secondary dark:text-text-muted-dark block">Próxima revisão (FSRS)</span>
+                        <strong className={livePreview.srs.isLapse ? 'text-primary-dark dark:text-primary-light' : 'text-ink dark:text-[#F5F5F7]'}>
+                          {livePreview.srs.isLapse
+                            ? `Reforço rápido em +${livePreview.srs.intervalDays}d`
+                            : `${livePreview.nextLabel} (+${livePreview.srs.intervalDays}d • ${livePreview.srs.difficulty})`}
+                        </strong>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -814,7 +1037,7 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
                 <button
                   type="button"
                   onClick={handleSaveReview}
-                  disabled={saving || Boolean(questionsError)}
+                  disabled={saving || Boolean(questionsError) || Boolean(reviewDateError)}
                   className="flex-1 py-3 bg-primary text-white font-bold rounded-xl shadow-glow-primary hover:bg-primary-dark transition-colors disabled:opacity-50"
                 >
                   {saving ? 'Salvando...' : 'Concluir'}
@@ -831,7 +1054,7 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
         onClose={() => setGuidedLesson(null)}
         lesson={guidedLesson}
         targetAccuracy={targetAccuracy}
-        examDate={profile?.data_prova || null}
+        examDate={effectiveExamDate}
         onCompleted={async (res) => {
           if (res.strategyState) setStrategyState(res.strategyState);
           await refreshUserData();

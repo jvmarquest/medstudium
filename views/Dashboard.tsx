@@ -497,6 +497,10 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
                       {primary.review.accuracy !== null
                         ? ` • Seu acerto atual: ${primary.review.accuracy}% (meta ${targetAccuracy}%)`
                         : ''}
+                      {' • '}Meta:{' '}
+                      <strong className="text-white">
+                        {primary.review.suggestedQuestions} questões ({primary.review.dosageLabel})
+                      </strong>
                     </p>
                   </>
                 ) : primary?.kind === 'new_lesson' ? (
@@ -846,6 +850,9 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
                       <h4 className="font-display text-sm sm:text-base font-bold text-ink dark:text-[#F5F5F7] leading-snug">
                         {rev.title}
                       </h4>
+                      <p className="text-xs font-bold text-primary-dark dark:text-primary-light tabular-nums mt-0.5">
+                        Meta: {rev.suggestedQuestions} questões • {rev.dosageLabel}
+                      </p>
                       {rev.accuracy !== null && (
                         <p className="text-xs text-ink-secondary dark:text-text-muted-dark tabular-nums mt-0.5">
                           <strong
@@ -901,7 +908,7 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
         onClose={() => setGuidedLesson(null)}
         lesson={guidedLesson}
         targetAccuracy={targetAccuracy}
-        examDate={profile?.data_prova || null}
+        examDate={effectiveExamDate || profile?.data_prova || null}
         onCompleted={async (res) => {
           if (res.strategyState) setStrategyState(res.strategyState);
           await refreshUserData();

@@ -1,5 +1,6 @@
 import React from 'react';
 import type { EvaluatedLesson, PrevalenceLevel, TargetAccuracy } from '../../lib/examIntelligence';
+import type { AdaptiveDosageMode } from '../../lib/srs';
 import { PrevalenceBadge } from './PrevalenceBadge';
 
 interface StudyNextCardProps {
@@ -16,6 +17,15 @@ const EXAM_TAG_STYLES: Record<PrevalenceLevel, string> = {
   media: 'bg-[#FFFBEB] dark:bg-[#2D2008] border-[#D97706]/30 text-[#B45309] dark:text-[#FBBF24]',
   baixa: 'bg-surface-subtle dark:bg-surface-highlight border-border-light dark:border-border-dark text-ink-secondary dark:text-text-secondary',
   irrelevante: 'bg-transparent border-dashed border-border-light dark:border-border-dark text-ink-secondary/80 dark:text-text-muted-dark',
+};
+
+const DOSAGE_TAG_STYLES: Record<AdaptiveDosageMode, string> = {
+  diagnostico: 'bg-surface-subtle dark:bg-surface-dark border-border-light dark:border-border-dark text-ink-secondary dark:text-text-secondary',
+  reforco_intensivo: 'bg-[#FFF1F2] dark:bg-[#300809] border-primary/35 text-primary-dark dark:text-primary-light',
+  consolidacao: 'bg-[#FFFBEB] dark:bg-[#2D2008] border-[#D97706]/35 text-[#B45309] dark:text-[#FBBF24]',
+  ajuste_fino: 'bg-[#FFFBEB] dark:bg-[#2D2008] border-[#D97706]/35 text-[#B45309] dark:text-[#FBBF24]',
+  manutencao_leve: 'bg-[#ECFDF5] dark:bg-[#0B2922] border-[#059669]/35 text-[#047857] dark:text-[#34D399]',
+  manutencao_relampago: 'bg-[#ECFDF5] dark:bg-[#0B2922] border-[#059669]/35 text-[#047857] dark:text-[#34D399]',
 };
 
 export const StudyNextCard: React.FC<StudyNextCardProps> = ({
@@ -86,6 +96,11 @@ export const StudyNextCard: React.FC<StudyNextCardProps> = ({
           <span className="px-2 py-0.5 rounded-full font-bold bg-surface-subtle dark:bg-surface-dark border border-border-light dark:border-border-dark text-ink dark:text-[#F5F5F7] tabular-nums">
             Meta: {lesson.suggestedQuestions} questões
           </span>
+          {lesson.matchedTheme && (lesson.matchedTheme.total_questoes || 0) > 0 && (
+            <span className={`px-2 py-0.5 rounded-full font-semibold border ${DOSAGE_TAG_STYLES[lesson.dosageMode]}`}>
+              {lesson.dosageLabel}
+            </span>
+          )}
         </div>
 
         {/* Motivo principal + gap para 90% */}

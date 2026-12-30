@@ -122,6 +122,9 @@ const Plan: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
           lastReview: t.ultima_revisao || null,
           nextReview: t.proxima_revisao,
           srsLevel: t.srs_level,
+          srsStability: t.srs_stability ?? null,
+          srsDifficulty: t.srs_difficulty ?? null,
+          srsLapses: t.srs_lapses ?? 0,
           difficulty: t.dificuldade as 'Fácil' | 'Médio' | 'Difícil',
           retentionRate: t.taxa_acerto,
           questionsTotal: t.total_questoes,
@@ -1046,7 +1049,7 @@ const Plan: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
         onClose={() => setGuidedLesson(null)}
         lesson={guidedLesson}
         targetAccuracy={strategyState.targetAccuracy}
-        examDate={profile?.data_prova || null}
+        examDate={resolvedCalendar.primaryExamDate || profile?.data_prova || null}
         onCompleted={async (res) => {
           if (res.strategyState) setStrategyState(res.strategyState);
           await refreshUserData();

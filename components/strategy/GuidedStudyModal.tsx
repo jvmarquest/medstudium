@@ -141,6 +141,8 @@ export const GuidedStudyModal: React.FC<GuidedStudyModalProps> = ({
       accuracy,
       examDate: examDate || null,
       targetAccuracy,
+      prevalenceLevel: lesson?.prevalenceLevel ?? 'media',
+      totalQuestions: parsedTotal,
       today: parsedStudyDate,
     });
     return {
@@ -161,6 +163,7 @@ export const GuidedStudyModal: React.FC<GuidedStudyModalProps> = ({
     parsedCorrect,
     targetAccuracy,
     examDate,
+    lesson?.prevalenceLevel,
     todayISO,
     tomorrowISO,
   ]);
@@ -171,9 +174,10 @@ export const GuidedStudyModal: React.FC<GuidedStudyModalProps> = ({
         currentLevel: 0,
         examDate: examDate || null,
         targetAccuracy,
+        prevalenceLevel: lesson?.prevalenceLevel ?? 'media',
         today: !dateError && parsedStudyDate ? parsedStudyDate : new Date(),
       }),
-    [examDate, targetAccuracy, dateError, parsedStudyDate]
+    [examDate, targetAccuracy, lesson?.prevalenceLevel, dateError, parsedStudyDate]
   );
 
   const handleSubmit = async () => {
@@ -298,9 +302,14 @@ export const GuidedStudyModal: React.FC<GuidedStudyModalProps> = ({
                 </span>
               ))}
             </div>
-            <p className="text-[11px] font-bold text-primary-dark dark:text-primary-light tabular-nums">
-              Meta sugerida: {lesson.suggestedQuestions} questões • Objetivo {targetAccuracy}%
-            </p>
+            <div className="space-y-0.5">
+              <p className="text-[11px] font-bold text-primary-dark dark:text-primary-light tabular-nums">
+                Meta sugerida: {lesson.suggestedQuestions} questões • {lesson.dosageLabel} • Objetivo {targetAccuracy}%
+              </p>
+              <p className="text-[11px] text-ink-secondary dark:text-text-secondary leading-snug">
+                {lesson.dosageReason}
+              </p>
+            </div>
           </div>
 
           {/* Toggle Por Questões | Estudo Livre */}
@@ -446,9 +455,11 @@ export const GuidedStudyModal: React.FC<GuidedStudyModalProps> = ({
                     </span>
                   </div>
                   <div className="text-right">
-                    <span className="text-ink-secondary dark:text-text-muted-dark block">Próxima revisão</span>
-                    <strong className="text-ink dark:text-[#F5F5F7]">
-                      {livePreview.nextLabel} (+{livePreview.srs.intervalDays}d • {livePreview.srs.difficulty})
+                    <span className="text-ink-secondary dark:text-text-muted-dark block">Próxima revisão (FSRS)</span>
+                    <strong className={livePreview.srs.isLapse ? 'text-primary-dark dark:text-primary-light' : 'text-ink dark:text-[#F5F5F7]'}>
+                      {livePreview.srs.isLapse
+                        ? `Reforço rápido em +${livePreview.srs.intervalDays}d`
+                        : `${livePreview.nextLabel} (+${livePreview.srs.intervalDays}d • ${livePreview.srs.difficulty})`}
                     </strong>
                   </div>
                 </div>

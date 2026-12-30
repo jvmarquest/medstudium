@@ -8,7 +8,12 @@ import { useNetwork } from '../contexts/NetworkContext';
 import { generateTopicIllustration } from '../services/imageService';
 import { useUser } from '../contexts/UserContext';
 import { calculateNextReview } from '../lib/srs';
-import { linkLessonToTheme } from '../lib/examIntelligence';
+import {
+  getThemeExamBadge,
+  linkLessonToTheme,
+  loadExamStrategy,
+  resolveExamCalendar,
+} from '../lib/examIntelligence';
 import { useToast } from '../components/Toast';
 
 interface AddThemePrefillState {
@@ -72,6 +77,30 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
   const [availableAreas, setAvailableAreas] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
 
+  const strategyState = useMemo(() => loadExamStrategy(), []);
+  const targetAccuracy = strategyState.targetAccuracy;
+  const effectiveExamDate = useMemo(
+    () => resolveExamCalendar(strategyState.selectedExams).primaryExamDate || profile?.data_prova || null,
+    [strategyState.selectedExams, profile?.data_prova]
+  );
+
+  const inferredBadge = useMemo(() => {
+    const cleanName = name.trim();
+    if (cleanName.length < 3) return null;
+    return getThemeExamBadge(
+      {
+        id: 'draft',
+        nome: cleanName,
+        especialidade: specialty.trim(),
+        grande_area: area || undefined,
+      },
+      strategyState.selectedExams,
+      undefined,
+      strategyState.lessonThemeLinks,
+      targetAccuracy
+    );
+  }, [name, specialty, area, strategyState.selectedExams, strategyState.lessonThemeLinks, targetAccuracy]);
+
   useEffect(() => {
     const areas = profile?.especialidades || session?.user.user_metadata?.specialties || [];
     setAvailableAreas(areas);
@@ -132,12 +161,24 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
       currentLevel: 0,
       evaluation: studyMode === 'free' ? (selfEvaluation || 'revisar') : undefined,
       accuracy: studyMode === 'questions' ? accuracy : undefined,
-      examDate: profile?.data_prova || null,
+      examDate: effectiveExamDate,
+      targetAccuracy,
+      prevalenceLevel: inferredBadge?.prevalenceLevel ?? 'media',
+      totalQuestions: studyMode === 'questions' ? parsedTotal : undefined,
       today: isNaN(baseDate.getTime()) ? new Date() : baseDate,
     });
 
     return { accuracy, srs };
-  }, [studyMode, parsedTotal, parsedCorrect, selfEvaluation, studyDate, profile?.data_prova]);
+  }, [
+    studyMode,
+    parsedTotal,
+    parsedCorrect,
+    selfEvaluation,
+    studyDate,
+    effectiveExamDate,
+    targetAccuracy,
+    inferredBadge?.prevalenceLevel,
+  ]);
 
   const nextReviewLabel = useMemo(() => {
     const today = new Date();
@@ -208,12 +249,16 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
         especialidade: specialty.trim(),
         grande_area: area,
         data_estudo_inicial: studyDate,
+        ultima_revisao: studyDate,
         total_questoes: t,
         acertos: c,
         taxa_acerto: preview.accuracy,
         dificuldade: preview.srs.difficulty,
         proxima_revisao: preview.srs.nextReviewDate,
         srs_level: preview.srs.nextLevel,
+        srs_stability: preview.srs.stability,
+        srs_difficulty: preview.srs.fsrsDifficulty,
+        srs_lapses: preview.srs.lapses,
       };
 
       if (studyMode === 'free') {
@@ -230,11 +275,28 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
       if (
         themeError &&
         themeError.message &&
-        (themeError.message.includes('self_evaluation') || themeError.message.includes('study_mode'))
+        (themeError.message.includes('self_evaluation') ||
+          themeError.message.includes('study_mode') ||
+          themeError.message.includes('ultima_revisao') ||
+          themeError.message.includes('srs_stability') ||
+          themeError.message.includes('srs_difficulty') ||
+          themeError.message.includes('srs_lapses'))
       ) {
         const fallbackTheme = { ...dbTheme };
         delete fallbackTheme.study_mode;
         delete fallbackTheme.self_evaluation;
+        if (themeError.message.includes('ultima_revisao')) {
+          delete fallbackTheme.ultima_revisao;
+        }
+        if (
+          themeError.message.includes('srs_stability') ||
+          themeError.message.includes('srs_difficulty') ||
+          themeError.message.includes('srs_lapses')
+        ) {
+          delete fallbackTheme.srs_stability;
+          delete fallbackTheme.srs_difficulty;
+          delete fallbackTheme.srs_lapses;
+        }
         const retry = await supabase.from('themes').insert(fallbackTheme).select().single();
         themeData = retry.data;
         themeError = retry.error;
