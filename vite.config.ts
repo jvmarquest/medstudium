@@ -18,6 +18,7 @@ interface DiskSnapshot {
   examStrategy: Record<string, unknown> | null;
   mockExams: unknown[] | null;
   skippedToday: Record<string, unknown> | null;
+  focusSessions?: unknown[] | null;
 }
 
 function getLocalDateStamp(date = new Date()): string {
@@ -44,6 +45,7 @@ function createEmptySnapshot(): DiskSnapshot {
     examStrategy: null,
     mockExams: null,
     skippedToday: null,
+    focusSessions: null,
   };
 }
 
@@ -110,6 +112,9 @@ function isValidSnapshotObject(candidate: unknown): candidate is Partial<DiskSna
   if (obj.skippedToday !== undefined && obj.skippedToday !== null && (typeof obj.skippedToday !== 'object' || Array.isArray(obj.skippedToday))) {
     return false;
   }
+  if (obj.focusSessions !== undefined && obj.focusSessions !== null && !Array.isArray(obj.focusSessions)) {
+    return false;
+  }
   return true;
 }
 
@@ -121,6 +126,7 @@ function normalizeSnapshot(raw: Partial<DiskSnapshot>): DiskSnapshot {
     examStrategy: (raw.examStrategy as Record<string, unknown> | null) ?? null,
     mockExams: (raw.mockExams as unknown[] | null) ?? null,
     skippedToday: (raw.skippedToday as Record<string, unknown> | null) ?? null,
+    focusSessions: (raw.focusSessions as unknown[] | null) ?? null,
   };
 }
 

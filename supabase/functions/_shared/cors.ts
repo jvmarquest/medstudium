@@ -13,8 +13,16 @@ function normalizeOrigin(raw: string): string | null {
   }
 }
 
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://medstudium.vercel.app',
+  'https://medstudium.com.br',
+  'https://www.medstudium.com.br',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+] as const;
+
 export function getAllowedOrigins(): string[] {
-  const origins = new Set<string>();
+  const origins = new Set<string>(DEFAULT_ALLOWED_ORIGINS);
   const siteUrl = Deno.env.get('SITE_URL');
   const extra = Deno.env.get('ALLOWED_ORIGINS');
 
@@ -28,12 +36,6 @@ export function getAllowedOrigins(): string[] {
       const normalized = normalizeOrigin(part);
       if (normalized) origins.add(normalized);
     }
-  }
-
-  // Fallback seguro apenas para desenvolvimento local
-  if (origins.size === 0) {
-    origins.add('http://localhost:3000');
-    origins.add('http://127.0.0.1:3000');
   }
 
   return Array.from(origins);

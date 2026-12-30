@@ -84,6 +84,9 @@ serve(async (req) => {
 
     // Limpeza explícita de dados pessoais/de estudo do titular (LGPD Art. 18, VI)
     const userScopedTables = [
+      'focus_sessions',
+      'mock_exams',
+      'user_exam_strategy',
       'theme_reviews',
       'reviews',
       'themes',

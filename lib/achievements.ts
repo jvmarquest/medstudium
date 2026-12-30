@@ -1,5 +1,6 @@
 import type { MockExamEntry } from './mockExams.ts';
 import { notifyLocalDiskChange } from './localDiskSync.ts';
+import { emitStudyMutation } from './studySyncBus.ts';
 
 export const FOCUS_SESSIONS_STORAGE_KEY = 'medstudium_focus_sessions_v1';
 
@@ -180,7 +181,7 @@ export function loadFocusSessions(): FocusSessionEntry[] {
   }
 }
 
-export function saveFocusSessions(entries: FocusSessionEntry[]): FocusSessionEntry[] {
+function writeFocusSessionsLocal(entries: FocusSessionEntry[]): FocusSessionEntry[] {
   const sanitized = entries
     .map(sanitizeFocusSession)
     .filter((item): item is FocusSessionEntry => item !== null)
@@ -197,6 +198,12 @@ export function saveFocusSessions(entries: FocusSessionEntry[]): FocusSessionEnt
   return sanitized;
 }
 
+export function saveFocusSessions(entries: FocusSessionEntry[]): FocusSessionEntry[] {
+  const sanitized = writeFocusSessionsLocal(entries);
+  emitStudyMutation({ store: 'focusSessions', type: 'replaceAll', entries: sanitized });
+  return sanitized;
+}
+
 export function recordFocusSession(durationMinutes: number, now: Date = new Date()): FocusSessionEntry[] {
   const safeMinutes = Math.round(Number(durationMinutes) || 0);
   if (safeMinutes <= 0) return loadFocusSessions();
@@ -208,17 +215,21 @@ export function recordFocusSession(durationMinutes: number, now: Date = new Date
     durationMinutes: safeMinutes,
   };
 
-  return saveFocusSessions([entry, ...loadFocusSessions()]);
+  const next = writeFocusSessionsLocal([entry, ...loadFocusSessions()]);
+  emitStudyMutation({ store: 'focusSessions', type: 'upsert', entry });
+  return next;
 }
 
 export function clearFocusSessions(): void {
-  if (!hasBrowserStorage()) return;
-  try {
-    window.localStorage.removeItem(FOCUS_SESSIONS_STORAGE_KEY);
-  } catch {
-    // ignora erro de acesso ao localStorage
+  if (hasBrowserStorage()) {
+    try {
+      window.localStorage.removeItem(FOCUS_SESSIONS_STORAGE_KEY);
+    } catch {
+      // ignora erro de acesso ao localStorage
+    }
+    notifyLocalDiskChange();
   }
-  notifyLocalDiskChange();
+  emitStudyMutation({ store: 'focusSessions', type: 'clear' });
 }
 
 function clampProgress(current: number, target: number): number {

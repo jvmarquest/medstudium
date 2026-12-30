@@ -63,6 +63,12 @@ function createFailClosedClient(message: string) {
       async updateUser() {
         return { data: { user: null }, error: err };
       },
+      async resend() {
+        return { data: { user: null, session: null, messageId: null }, error: err };
+      },
+      async resetPasswordForEmail() {
+        return { data: {}, error: err };
+      },
       onAuthStateChange() {
         return { data: { subscription: { unsubscribe() {} } } };
       },

@@ -24,13 +24,42 @@ function assertSafeStripeUrl(rawUrl: unknown): string {
   return parsed.toString();
 }
 
-function extractInvokeError(error: unknown, fallback: string): string {
+export async function extractFunctionErrorMessage(
+  error: unknown,
+  fallback: string
+): Promise<string> {
   if (!error) return fallback;
   if (typeof error === 'string') return error;
-  if (error instanceof Error && error.message) return error.message;
-  if (typeof error === 'object' && 'message' in error && typeof (error as any).message === 'string') {
-    return (error as any).message;
+
+  if (typeof error === 'object') {
+    const ctx = (error as any).context;
+    if (ctx && typeof ctx.json === 'function') {
+      try {
+        const target = typeof ctx.clone === 'function' ? ctx.clone() : ctx;
+        const body = await target.json();
+        if (body && typeof body === 'object') {
+          if (typeof body.error === 'string' && body.error.trim()) {
+            return body.error.trim();
+          }
+          if (typeof body.message === 'string' && body.message.trim()) {
+            return body.message.trim();
+          }
+        }
+      } catch {
+        // corpo não é JSON ou já foi consumido
+      }
+    }
+
+    const msg = (error as any).message;
+    if (
+      typeof msg === 'string' &&
+      msg.trim() &&
+      !msg.includes('non-2xx status code')
+    ) {
+      return msg.trim();
+    }
   }
+
   return fallback;
 }
 
@@ -56,7 +85,12 @@ export async function startCheckout(plan: 'monthly' | 'lifetime'): Promise<void>
   });
 
   if (error) {
-    throw new Error(extractInvokeError(error, 'Erro ao se comunicar com o servidor de pagamentos.'));
+    throw new Error(
+      await extractFunctionErrorMessage(
+        error,
+        'Erro ao se comunicar com o servidor de pagamentos.'
+      )
+    );
   }
 
   if (!data) {
@@ -92,7 +126,12 @@ export async function openCustomerPortal(): Promise<void> {
   });
 
   if (error) {
-    throw new Error(extractInvokeError(error, 'Não foi possível abrir o portal de cobrança.'));
+    throw new Error(
+      await extractFunctionErrorMessage(
+        error,
+        'Não foi possível abrir o portal de cobrança.'
+      )
+    );
   }
 
   if (!data) {
@@ -121,7 +160,10 @@ export async function activateFreePlan(): Promise<{ success: boolean; error?: st
   if (error) {
     return {
       success: false,
-      error: extractInvokeError(error, 'Não foi possível ativar o plano gratuito.'),
+      error: await extractFunctionErrorMessage(
+        error,
+        'Não foi possível ativar o plano gratuito.'
+      ),
     };
   }
 

@@ -13,6 +13,7 @@ import {
   type TargetAccuracy,
 } from './examIntelligence.ts';
 import { notifyLocalDiskChange } from './localDiskSync.ts';
+import { emitStudyMutation } from './studySyncBus.ts';
 import {
   calculateNextReview,
   type CalculateNextReviewResult,
@@ -103,6 +104,7 @@ export interface CompleteGuidedStudyResult {
   gapToTarget?: number;
   limitReached?: boolean;
   error?: string;
+  warning?: string;
   strategyState?: ExamStrategyState;
 }
 
@@ -207,6 +209,45 @@ export function getSkippedLessonIdsToday(today: Date = new Date()): string[] {
   }
 }
 
+export function getSkippedTodaySnapshot(): { date: string | null; lessonIds: string[] } {
+  const raw = safeStorage.getItem(SKIPPED_TODAY_STORAGE_KEY);
+  if (!raw) return { date: null, lessonIds: [] };
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<SkippedStoreRecord>;
+    if (!parsed || typeof parsed.date !== 'string' || !Array.isArray(parsed.lessonIds)) {
+      return { date: null, lessonIds: [] };
+    }
+    return {
+      date: parsed.date,
+      lessonIds: Array.from(
+        new Set(parsed.lessonIds.filter((id): id is string => typeof id === 'string' && id.length > 0))
+      ),
+    };
+  } catch {
+    return { date: null, lessonIds: [] };
+  }
+}
+
+export function setSkippedLessonsForDate(date: string | null, lessonIds: string[]): void {
+  const cleanIds = Array.from(
+    new Set((lessonIds || []).filter((id): id is string => typeof id === 'string' && id.length > 0))
+  );
+  if (!date || cleanIds.length === 0) {
+    safeStorage.removeItem(SKIPPED_TODAY_STORAGE_KEY);
+    notifyLocalDiskChange();
+    emitStudyMutation({ store: 'skippedToday', type: 'clear' });
+    return;
+  }
+  const record: SkippedStoreRecord = {
+    date,
+    lessonIds: cleanIds,
+  };
+  safeStorage.setItem(SKIPPED_TODAY_STORAGE_KEY, JSON.stringify(record));
+  notifyLocalDiskChange();
+  emitStudyMutation({ store: 'skippedToday', type: 'save' });
+}
+
 export function skipLessonForToday(lessonId: string, today: Date = new Date()): string[] {
   const todayISO = formatLocalISO(startOfLocalDay(today));
   const current = new Set(getSkippedLessonIdsToday(today));
@@ -220,12 +261,14 @@ export function skipLessonForToday(lessonId: string, today: Date = new Date()): 
   };
   safeStorage.setItem(SKIPPED_TODAY_STORAGE_KEY, JSON.stringify(record));
   notifyLocalDiskChange();
+  emitStudyMutation({ store: 'skippedToday', type: 'save' });
   return nextIds;
 }
 
 export function clearSkippedLessonsToday(): void {
   safeStorage.removeItem(SKIPPED_TODAY_STORAGE_KEY);
   notifyLocalDiskChange();
+  emitStudyMutation({ store: 'skippedToday', type: 'clear' });
 }
 
 // ============================================================================
@@ -525,8 +568,10 @@ export async function completeGuidedLessonStudy(
     };
   }
 
+  const warnings: string[] = [];
+
   // Insere revisão concluída para alimentar Heatmap / Evolução em Estatísticas
-  await dbClient.from('reviews').insert({
+  const { error: reviewError } = await dbClient.from('reviews').insert({
     theme_id: createdTheme.id,
     user_id: userId,
     data_prevista: todayStr,
@@ -535,9 +580,14 @@ export async function completeGuidedLessonStudy(
     dificuldade_resultante: srsResult.difficulty,
   });
 
+  if (reviewError) {
+    console.warn('[guidedStudy] Falha ao registrar revisão em reviews:', reviewError.message);
+    warnings.push('Tema salvo, mas não foi possível registrar a revisão no histórico.');
+  }
+
   // Histórico detalhado (best-effort)
   try {
-    await dbClient.from('theme_reviews').insert({
+    const { error: themeReviewError } = await dbClient.from('theme_reviews').insert({
       user_id: userId,
       theme_id: createdTheme.id,
       total_questions: totalQ,
@@ -545,16 +595,22 @@ export async function completeGuidedLessonStudy(
       accuracy_percent: accuracy,
       difficulty: srsResult.difficulty,
     });
+    if (themeReviewError) {
+      console.warn('[guidedStudy] Falha ao registrar detalhe em theme_reviews:', themeReviewError.message);
+    }
   } catch {
     // tabela auxiliar opcional não bloqueia conclusão
   }
 
   // Atualiza carimbo de sincronização do usuário (best-effort)
   try {
-    await dbClient
+    const { error: prefError } = await dbClient
       .from('user_preferences')
       .update({ last_sync_at: new Date().toISOString() })
       .eq('user_id', userId);
+    if (prefError) {
+      console.warn('[guidedStudy] Falha ao atualizar last_sync_at:', prefError.message);
+    }
   } catch {
     // não bloqueia se tabela/coluna não existir
   }
@@ -581,6 +637,7 @@ export async function completeGuidedLessonStudy(
     accuracy,
     reachedTarget,
     gapToTarget,
+    ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}),
     strategyState: nextState,
   };
 }

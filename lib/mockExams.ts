@@ -1,6 +1,7 @@
 import type { ExamId, TargetAccuracy } from './examIntelligence.ts';
 import type { MedcofArea } from './medcofSchedule.ts';
 import { notifyLocalDiskChange } from './localDiskSync.ts';
+import { emitStudyMutation } from './studySyncBus.ts';
 
 export type MockExamKind = 'prova_antiga' | 'simulado';
 
@@ -493,10 +494,16 @@ export function loadMockExams(): MockExamEntry[] {
   }
 }
 
-export function saveMockExams(exams: MockExamEntry[]): MockExamEntry[] {
+function writeMockExamsLocal(exams: MockExamEntry[]): MockExamEntry[] {
   const sorted = sortExamsChronologicallyDesc(Array.isArray(exams) ? exams : []);
   safeStorage.setItem(MOCK_EXAMS_STORAGE_KEY, JSON.stringify(sorted));
   notifyLocalDiskChange();
+  return sorted;
+}
+
+export function saveMockExams(exams: MockExamEntry[]): MockExamEntry[] {
+  const sorted = writeMockExamsLocal(exams);
+  emitStudyMutation({ store: 'mockExams', type: 'replaceAll', entries: sorted });
   return sorted;
 }
 
@@ -508,7 +515,8 @@ export function addMockExam(input: AddMockExamInput): MockExamEntry {
     createdAt: new Date().toISOString(),
   };
   const current = loadMockExams();
-  saveMockExams([entry, ...current]);
+  writeMockExamsLocal([entry, ...current]);
+  emitStudyMutation({ store: 'mockExams', type: 'upsert', entry });
   return entry;
 }
 
@@ -546,18 +554,21 @@ export function updateMockExam(
 
   const next = current.slice();
   next[idx] = updated;
-  saveMockExams(next);
+  writeMockExamsLocal(next);
+  emitStudyMutation({ store: 'mockExams', type: 'upsert', entry: updated });
   return updated;
 }
 
 export function deleteMockExam(id: string): MockExamEntry[] {
-  const next = loadMockExams().filter((item) => item.id !== id);
-  return saveMockExams(next);
+  const next = writeMockExamsLocal(loadMockExams().filter((item) => item.id !== id));
+  emitStudyMutation({ store: 'mockExams', type: 'delete', id });
+  return next;
 }
 
 export function clearMockExams(): void {
   safeStorage.removeItem(MOCK_EXAMS_STORAGE_KEY);
   notifyLocalDiskChange();
+  emitStudyMutation({ store: 'mockExams', type: 'clear' });
 }
 
 // ============================================================================

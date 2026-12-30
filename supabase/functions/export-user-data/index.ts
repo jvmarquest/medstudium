@@ -36,16 +36,29 @@ serve(async (req) => {
       return jsonResponse({ error: 'Sessão inválida ou expirada.' }, 401, cors.headers);
     }
 
-    const [profileRes, prefsRes, subsRes, themesRes, reviewsRes, themeReviewsRes, consentsRes] =
-      await Promise.all([
-        supabaseAdmin.from('profiles').select('id, plan, subscription_status, is_premium, trial_started_at, trial_expires_at, current_period_end, onboarding_completed, updated_at').eq('id', user.id).maybeSingle(),
-        supabaseAdmin.from('user_preferences').select('*').eq('user_id', user.id).maybeSingle(),
-        supabaseAdmin.from('subscriptions').select('status, plan, expires_at').eq('user_id', user.id),
-        supabaseAdmin.from('themes').select('*').eq('user_id', user.id),
-        supabaseAdmin.from('reviews').select('*').eq('user_id', user.id),
-        supabaseAdmin.from('theme_reviews').select('*').eq('user_id', user.id),
-        supabaseAdmin.from('user_consents').select('terms_version, privacy_version, source, accepted, accepted_at').eq('user_id', user.id).order('accepted_at', { ascending: false }),
-      ]);
+    const [
+      profileRes,
+      prefsRes,
+      subsRes,
+      themesRes,
+      reviewsRes,
+      themeReviewsRes,
+      consentsRes,
+      examStrategyRes,
+      mockExamsRes,
+      focusSessionsRes,
+    ] = await Promise.all([
+      supabaseAdmin.from('profiles').select('id, plan, subscription_status, is_premium, trial_started_at, trial_expires_at, current_period_end, onboarding_completed, updated_at').eq('id', user.id).maybeSingle(),
+      supabaseAdmin.from('user_preferences').select('*').eq('user_id', user.id).maybeSingle(),
+      supabaseAdmin.from('subscriptions').select('status, plan, expires_at').eq('user_id', user.id),
+      supabaseAdmin.from('themes').select('*').eq('user_id', user.id),
+      supabaseAdmin.from('reviews').select('*').eq('user_id', user.id),
+      supabaseAdmin.from('theme_reviews').select('*').eq('user_id', user.id),
+      supabaseAdmin.from('user_consents').select('terms_version, privacy_version, source, accepted, accepted_at').eq('user_id', user.id).order('accepted_at', { ascending: false }),
+      supabaseAdmin.from('user_exam_strategy').select('*').eq('user_id', user.id).maybeSingle(),
+      supabaseAdmin.from('mock_exams').select('*').eq('user_id', user.id).order('date', { ascending: false }),
+      supabaseAdmin.from('focus_sessions').select('*').eq('user_id', user.id).order('completed_at', { ascending: false }),
+    ]);
 
     const payload: Record<string, unknown> = {
       exported_at: new Date().toISOString(),
@@ -64,6 +77,9 @@ serve(async (req) => {
       reviews: reviewsRes.data || [],
       theme_reviews: themeReviewsRes.data || [],
       user_consents: consentsRes.error ? [] : (consentsRes.data || []),
+      exam_strategy: examStrategyRes.error ? null : (examStrategyRes.data || null),
+      mock_exams: mockExamsRes.error ? [] : (mockExamsRes.data || []),
+      focus_sessions: focusSessionsRes.error ? [] : (focusSessionsRes.data || []),
     };
 
     return jsonResponse(payload, 200, cors.headers);

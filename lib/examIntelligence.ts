@@ -8,6 +8,7 @@ import {
   type MedcofRelevance,
 } from './medcofSchedule.ts';
 import { notifyLocalDiskChange } from './localDiskSync.ts';
+import { emitStudyMutation } from './studySyncBus.ts';
 
 export type ExamId = 'SCMBH' | 'FELUMA' | 'PSU-MG';
 export type ExamTier = 'S' | 'A' | 'B' | 'C';
@@ -1258,7 +1259,15 @@ export function saveExamStrategy(nextState: ExamStrategyState): ExamStrategyStat
   };
   safeStorage.setItem(EXAM_STRATEGY_STORAGE_KEY, JSON.stringify(normalized));
   notifyLocalDiskChange();
+  emitStudyMutation({ store: 'examStrategy', type: 'save' });
   return normalized;
+}
+
+export function clearExamStrategy(): void {
+  safeStorage.removeItem(EXAM_STRATEGY_STORAGE_KEY);
+  safeStorage.removeItem(LEGACY_EXAM_STRATEGY_STORAGE_KEY);
+  notifyLocalDiskChange();
+  emitStudyMutation({ store: 'examStrategy', type: 'clear' });
 }
 
 export function toggleLessonCompleted(lessonId: string): ExamStrategyState {

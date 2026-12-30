@@ -87,7 +87,6 @@ function createDefaultSeed(): LocalDB {
     ],
     user_preferences: [
       {
-        id: LOCAL_ADMIN_ID,
         user_id: LOCAL_ADMIN_ID,
         nome: 'Admin',
         sexo: 'M',
@@ -683,7 +682,7 @@ export function importLocalAccountData(payload: Record<string, any>): void {
     const prefRow = cloneRow(payload.preferences);
     const userId = prefRow.user_id || LOCAL_ADMIN_ID;
     const filtered = (next.user_preferences || []).filter((p) => p.user_id !== userId);
-    next.user_preferences = [{ ...prefRow, id: prefRow.id || userId, user_id: userId }, ...filtered];
+    next.user_preferences = [{ ...prefRow, user_id: userId }, ...filtered];
   }
 
   saveDB(ensureAdminSeed(next));
@@ -807,6 +806,20 @@ export function createLocalSupabaseClient() {
       return { data: { user: updatedSession.user }, error: null };
     },
 
+    async resend(_credentials?: any) {
+      return {
+        data: { user: null, session: null, messageId: null },
+        error: { message: 'Modo Local ativo: envio de e-mails desativado.' },
+      };
+    },
+
+    async resetPasswordForEmail(_email?: string, _options?: any) {
+      return {
+        data: {},
+        error: { message: 'Modo Local ativo: recuperação de senha por e-mail desativada.' },
+      };
+    },
+
     onAuthStateChange(callback: AuthChangeCallback) {
       authListeners.add(callback);
       return {
@@ -849,7 +862,10 @@ export function createLocalSupabaseClient() {
         const profile = db.profiles.find((p) => p.id === userId);
 
         if (profile) {
-          if (profile.plan === 'monthly' || profile.plan === 'lifetime') {
+          if (
+            profile.subscription_status === 'active' ||
+            profile.subscription_status === 'canceled_pending'
+          ) {
             return {
               data: {
                 success: false,

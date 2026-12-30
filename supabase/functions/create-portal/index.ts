@@ -56,7 +56,7 @@ serve(async (req) => {
 
     const session = await stripe.billingPortal.sessions.create({
       customer: profile.stripe_customer_id,
-      return_url: `${siteUrl}/settings`,
+      return_url: `${siteUrl}/configuracoes`,
     });
 
     return jsonResponse({ url: session.url }, 200, cors.headers);

@@ -1,5 +1,13 @@
 import { isLocalMode, supabase } from '../supabase';
-import { loadExamStrategy, saveExamStrategy } from './examIntelligence';
+import { extractFunctionErrorMessage } from './checkout';
+import {
+  clearStudyDataOnLogout,
+  mapRowToFocusSession,
+  mapRowToMockExam,
+  mapRowToStrategy,
+} from './cloudStudySync';
+import { clearExamStrategy, loadExamStrategy, saveExamStrategy } from './examIntelligence';
+import { clearSkippedLessonsToday, setSkippedLessonsForDate } from './guidedStudy';
 import { syncLocalStorageToDiskNow } from './localDiskSync';
 import { clearMockExams, loadMockExams, saveMockExams, type MockExamEntry } from './mockExams';
 import {
@@ -85,7 +93,12 @@ export async function exportUserData(): Promise<ExportUserDataResult> {
   });
 
   if (error) {
-    throw new Error('Não foi possível exportar seus dados agora. Tente novamente em instantes.');
+    throw new Error(
+      await extractFunctionErrorMessage(
+        error,
+        'Não foi possível exportar seus dados agora. Tente novamente em instantes.'
+      )
+    );
   }
 
   if (!data || typeof data !== 'object') {
@@ -96,13 +109,41 @@ export async function exportUserData(): Promise<ExportUserDataResult> {
     throw new Error(String((data as any).error));
   }
 
+  const serverData = data as Record<string, unknown>;
+  const examStrategy =
+    serverData.exam_strategy &&
+    typeof serverData.exam_strategy === 'object' &&
+    !Array.isArray(serverData.exam_strategy)
+      ? mapRowToStrategy(serverData.exam_strategy as Record<string, any>).strategy
+      : loadExamStrategy();
+
+  const mockExams = Array.isArray(serverData.mock_exams)
+    ? serverData.mock_exams
+        .map((row: unknown) =>
+          row && typeof row === 'object'
+            ? mapRowToMockExam(row as Record<string, any>)
+            : null
+        )
+        .filter((entry): entry is MockExamEntry => entry !== null)
+    : loadMockExams();
+
+  const focusSessions = Array.isArray(serverData.focus_sessions)
+    ? serverData.focus_sessions
+        .map((row: unknown) =>
+          row && typeof row === 'object'
+            ? mapRowToFocusSession(row as Record<string, any>)
+            : null
+        )
+        .filter((entry): entry is FocusSessionEntry => entry !== null)
+    : loadFocusSessions();
+
   return {
     data: {
       backup_version: 2,
-      ...(data as Record<string, unknown>),
-      exam_strategy: loadExamStrategy(),
-      mock_exams: loadMockExams(),
-      focus_sessions: loadFocusSessions(),
+      ...serverData,
+      exam_strategy: examStrategy,
+      mock_exams: mockExams,
+      focus_sessions: focusSessions,
     },
     filename,
   };
@@ -145,45 +186,127 @@ export async function importFullBackup(raw: unknown): Promise<ImportBackupResult
     throw new Error('O arquivo JSON não contém dados reconhecíveis do MedStudium.');
   }
 
-  importLocalAccountData(localDbCandidate);
+  let themesCount = 0;
+  let reviewsCount = 0;
+
+  if (isLocalMode) {
+    importLocalAccountData(localDbCandidate);
+    themesCount = Array.isArray(localDbCandidate.themes) ? localDbCandidate.themes.length : 0;
+    reviewsCount = Array.isArray(localDbCandidate.reviews) ? localDbCandidate.reviews.length : 0;
+  } else {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+
+    if (!session?.user) {
+      throw new Error('Você precisa estar logado para restaurar um backup.');
+    }
+
+    const userId = session.user.id;
+
+    const prefCandidate =
+      localDbCandidate.preferences &&
+      typeof localDbCandidate.preferences === 'object' &&
+      !Array.isArray(localDbCandidate.preferences)
+        ? (localDbCandidate.preferences as Record<string, any>)
+        : Array.isArray(localDbCandidate.user_preferences) &&
+            localDbCandidate.user_preferences.length > 0 &&
+            typeof localDbCandidate.user_preferences[0] === 'object'
+          ? (localDbCandidate.user_preferences[0] as Record<string, any>)
+          : null;
+
+    if (prefCandidate) {
+      const prefRow: Record<string, any> = { ...prefCandidate, user_id: userId };
+      delete prefRow.id;
+      const { error: prefErr } = await supabase
+        .from('user_preferences')
+        .upsert(prefRow, { onConflict: 'user_id' });
+      if (prefErr) {
+        throw new Error(
+          `Não foi possível restaurar suas preferências: ${prefErr.message}`
+        );
+      }
+    }
+
+    if (Array.isArray(localDbCandidate.themes) && localDbCandidate.themes.length > 0) {
+      const themeRows = localDbCandidate.themes
+        .filter((t: unknown): t is Record<string, any> => Boolean(t) && typeof t === 'object')
+        .map((t: Record<string, any>) => ({
+          ...t,
+          user_id: userId,
+        }));
+      if (themeRows.length > 0) {
+        const { error: themesErr } = await supabase
+          .from('themes')
+          .upsert(themeRows, { onConflict: 'id' });
+        if (themesErr) {
+          throw new Error(`Não foi possível restaurar os temas: ${themesErr.message}`);
+        }
+        themesCount = themeRows.length;
+      }
+    }
+
+    if (Array.isArray(localDbCandidate.reviews) && localDbCandidate.reviews.length > 0) {
+      const reviewRows = localDbCandidate.reviews
+        .filter((r: unknown): r is Record<string, any> => Boolean(r) && typeof r === 'object')
+        .map((r: Record<string, any>) => ({
+          ...r,
+          user_id: userId,
+        }));
+      if (reviewRows.length > 0) {
+        const { error: reviewsErr } = await supabase
+          .from('reviews')
+          .upsert(reviewRows, { onConflict: 'id' });
+        if (reviewsErr) {
+          throw new Error(`Não foi possível restaurar as revisões: ${reviewsErr.message}`);
+        }
+        reviewsCount = reviewRows.length;
+      }
+    }
+  }
 
   const strategyRaw = (obj.examStrategy ?? obj.exam_strategy) as Record<string, any> | undefined;
   let completedLessons = 0;
-  if (strategyRaw && typeof strategyRaw === 'object') {
-    const savedStrategy = saveExamStrategy({
-      selectedExams: strategyRaw.selectedExams,
-      currentBlock: strategyRaw.currentBlock ?? 1,
-      completedLessonIds: Array.isArray(strategyRaw.completedLessonIds)
-        ? strategyRaw.completedLessonIds
-        : [],
-      lessonThemeLinks:
-        strategyRaw.lessonThemeLinks && typeof strategyRaw.lessonThemeLinks === 'object'
-          ? strategyRaw.lessonThemeLinks
-          : {},
-      targetAccuracy: strategyRaw.targetAccuracy === 80 ? 80 : 90,
-    });
+  if (strategyRaw && typeof strategyRaw === 'object' && !Array.isArray(strategyRaw)) {
+    const mapped = mapRowToStrategy(strategyRaw);
+    const savedStrategy = saveExamStrategy(mapped.strategy);
+    if (mapped.skippedDate && mapped.skippedLessonIds.length > 0) {
+      setSkippedLessonsForDate(mapped.skippedDate, mapped.skippedLessonIds);
+    }
     completedLessons = savedStrategy.completedLessonIds.length;
   }
 
-  const mockExamsRaw = (obj.mockExams ?? obj.mock_exams) as MockExamEntry[] | undefined;
+  const mockExamsRaw = (obj.mockExams ?? obj.mock_exams) as unknown[] | undefined;
   let mockExams = 0;
   if (Array.isArray(mockExamsRaw)) {
-    const savedMocks = saveMockExams(mockExamsRaw);
+    const normalizedMocks = mockExamsRaw
+      .map((item) =>
+        item && typeof item === 'object' ? mapRowToMockExam(item as Record<string, any>) : null
+      )
+      .filter((entry): entry is MockExamEntry => entry !== null);
+    const savedMocks = saveMockExams(normalizedMocks);
     mockExams = savedMocks.length;
   }
 
-  const focusSessionsRaw = (obj.focusSessions ?? obj.focus_sessions) as
-    | FocusSessionEntry[]
-    | undefined;
+  const focusSessionsRaw = (obj.focusSessions ?? obj.focus_sessions) as unknown[] | undefined;
   if (Array.isArray(focusSessionsRaw)) {
-    saveFocusSessions(focusSessionsRaw);
+    const normalizedFocus = focusSessionsRaw
+      .map((item) =>
+        item && typeof item === 'object'
+          ? mapRowToFocusSession(item as Record<string, any>)
+          : null
+      )
+      .filter((entry): entry is FocusSessionEntry => entry !== null);
+    saveFocusSessions(normalizedFocus);
   }
 
-  await syncLocalStorageToDiskNow();
+  if (isLocalMode) {
+    await syncLocalStorageToDiskNow();
+  }
 
   return {
-    themes: Array.isArray(localDbCandidate.themes) ? localDbCandidate.themes.length : 0,
-    reviews: Array.isArray(localDbCandidate.reviews) ? localDbCandidate.reviews.length : 0,
+    themes: themesCount,
+    reviews: reviewsCount,
     completedLessons,
     mockExams,
   };
@@ -223,8 +346,11 @@ export async function deleteUserAccount(): Promise<DeleteAccountResult> {
     } catch {
       // prossegue com limpeza local
     }
+    clearExamStrategy();
+    clearSkippedLessonsToday();
     clearMockExams();
     clearFocusSessions();
+    clearStudyDataOnLogout();
     clearLocalAccountData();
     return {
       success: true,
@@ -246,7 +372,12 @@ export async function deleteUserAccount(): Promise<DeleteAccountResult> {
   });
 
   if (error) {
-    throw new Error('Não foi possível excluir sua conta agora. Tente novamente ou contate o suporte.');
+    throw new Error(
+      await extractFunctionErrorMessage(
+        error,
+        'Não foi possível excluir sua conta agora. Tente novamente ou contate o suporte.'
+      )
+    );
   }
 
   if (!data || (typeof data === 'object' && 'success' in data && !(data as any).success)) {
@@ -257,8 +388,7 @@ export async function deleteUserAccount(): Promise<DeleteAccountResult> {
     throw new Error(serverMsg);
   }
 
-  clearMockExams();
-  clearFocusSessions();
+  clearStudyDataOnLogout();
 
   try {
     await supabase.auth.signOut();
