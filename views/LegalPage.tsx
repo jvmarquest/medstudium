@@ -142,27 +142,15 @@ const LegalPage: React.FC<LegalPageProps> = ({ doc }) => {
               </section>
 
               <section className="space-y-2">
-                <h2 className="text-lg font-bold text-slate-900 dark:text-white">4. Planos, Pagamentos e Escopo do Plano Vitalício</h2>
-                <ul className="list-disc pl-5 space-y-1.5">
-                  <li>
-                    <strong>Plano Gratuito:</strong> permite organizar até 10 temas ativos, com recursos básicos.
-                  </li>
-                  <li>
-                    <strong>Plano Mensal:</strong> assinatura recorrente mensal, processada via Stripe, renovada
-                    automaticamente até cancelamento.
-                  </li>
-                  <li>
-                    <strong>Plano Vitalício:</strong> pagamento único que garante acesso aos recursos do plano enquanto
-                    a plataforma MedStudium estiver em operação. Em eventual descontinuação futura do serviço, será
-                    garantido aviso prévio razoável e ferramenta para exportação integral dos dados do usuário.
-                  </li>
-                </ul>
+                <h2 className="text-lg font-bold text-slate-900 dark:text-white">4. Acesso Gratuito e Integral</h2>
                 <p>
-                  Regras de cancelamento e direito de arrependimento (7 dias) constam na{' '}
-                  <Link to="/reembolso" className="text-primary-dark dark:text-primary-light font-semibold hover:underline">
-                    Política de Cancelamento e Reembolso
-                  </Link>
-                  .
+                  O MedStudium oferece <strong>acesso integral e gratuito</strong> a todas as contas cadastradas, sem
+                  distinção entre planos gratuitos ou pagos, sem cobrança recorrente e sem limite de temas, revisões ou
+                  simulados.
+                </p>
+                <p>
+                  O usuário pode exportar seus dados integralmente em JSON a qualquer momento na área de{' '}
+                  <strong>Configurações → Privacidade &amp; Dados</strong>.
                 </p>
               </section>
 
@@ -221,10 +209,6 @@ const LegalPage: React.FC<LegalPageProps> = ({ doc }) => {
                     <strong>Consentimentos:</strong> versão dos documentos aceitos, data/hora e origem do aceite.
                   </li>
                   <li>
-                    <strong>Assinatura e cobrança:</strong> status do plano e identificadores de transação processados
-                    pela Stripe (não armazenamos dados completos de cartão de crédito).
-                  </li>
-                  <li>
                     <strong>Registros de acesso:</strong> data/hora, IP e metadados técnicos de segurança (Marco Civil
                     da Internet).
                   </li>
@@ -234,8 +218,8 @@ const LegalPage: React.FC<LegalPageProps> = ({ doc }) => {
               <section className="space-y-2">
                 <h2 className="text-lg font-bold text-slate-900 dark:text-white">3. Bases Legais (LGPD Art. 7º)</h2>
                 <p>
-                  Tratamos dados pessoais com fundamento na <strong>execução de contrato</strong> (entrega da conta,
-                  SRS e assinatura), <strong>cumprimento de obrigação legal</strong> (Marco Civil e obrigações fiscais),{' '}
+                  Tratamos dados pessoais com fundamento na <strong>execução de contrato</strong> (entrega da conta e
+                  do sistema SRS), <strong>cumprimento de obrigação legal</strong> (Marco Civil da Internet),{' '}
                   <strong>legítimo interesse</strong> (segurança e prevenção a fraudes) e <strong>consentimento</strong>{' '}
                   quando especificamente solicitado.
                 </p>
@@ -259,10 +243,6 @@ const LegalPage: React.FC<LegalPageProps> = ({ doc }) => {
                       <tr>
                         <td className="p-3 font-semibold">Supabase</td>
                         <td className="p-3">Autenticação, banco de dados e Edge Functions</td>
-                      </tr>
-                      <tr>
-                        <td className="p-3 font-semibold">Stripe</td>
-                        <td className="p-3">Processamento de pagamentos e gestão de assinaturas</td>
                       </tr>
                       <tr>
                         <td className="p-3 font-semibold">Vercel</td>
@@ -311,42 +291,20 @@ const LegalPage: React.FC<LegalPageProps> = ({ doc }) => {
             <div className="space-y-6 text-sm sm:text-base text-slate-700 dark:text-slate-300 max-w-prose">
               <section className="space-y-2">
                 <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-                  1. Direito de Arrependimento (7 dias — CDC Art. 49)
+                  1. Plataforma 100% Gratuita
                 </h2>
                 <p>
-                  Conforme o Código de Defesa do Consumidor (art. 49) e o Decreto nº 7.962/2013 (art. 5º), você pode
-                  desistir de qualquer contratação paga (<strong>Plano Mensal</strong> ou{' '}
-                  <strong>Plano Vitalício</strong>) em até <strong>7 dias corridos</strong> contados da confirmação do
-                  pagamento, sem necessidade de justificativa, com <strong>reembolso integral</strong>.
+                  O MedStudium oferece <strong>acesso integral e gratuito</strong> para todas as contas cadastradas —
+                  atualmente não há planos pagos nem cobranças recorrentes.
                 </p>
               </section>
 
               <section className="space-y-2">
-                <h2 className="text-lg font-bold text-slate-900 dark:text-white">2. Como Solicitar Reembolso ou Arrependimento</h2>
+                <h2 className="text-lg font-bold text-slate-900 dark:text-white">2. Dúvidas ou Solicitações Históricas</h2>
                 <p>
-                  Envie sua solicitação pela própria área de contato/suporte ou para{' '}
-                  <strong>[E-MAIL SUPORTE]</strong> informando o e-mail da conta e a data do pagamento. Você receberá
-                  confirmação imediata de recebimento e resposta conclusiva em até <strong>5 dias úteis</strong>{' '}
-                  (Decreto nº 7.962/2013, art. 4º).
-                </p>
-              </section>
-
-              <section className="space-y-2">
-                <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-                  3. Cancelamento do Plano Mensal (após 7 dias)
-                </h2>
-                <p>
-                  A assinatura mensal possui renovação automática, mas pode ser cancelada a qualquer momento sem multa
-                  em <strong>Configurações → Meu Plano</strong> ou no Portal do Cliente Stripe. O cancelamento impede
-                  cobranças futuras e mantém seu acesso Premium até o final do ciclo já pago.
-                </p>
-              </section>
-
-              <section className="space-y-2">
-                <h2 className="text-lg font-bold text-slate-900 dark:text-white">4. Estorno e Prazos Bancários</h2>
-                <p>
-                  Após processado o reembolso via Stripe, o prazo de efetivação na fatura ou extrato depende da
-                  operadora do cartão ou instituição financeira utilizada.
+                  Caso possua alguma dúvida sobre cobranças anteriores ou atendimento ao consumidor, envie um e-mail
+                  para <strong>[E-MAIL SUPORTE]</strong> informando o e-mail da conta. Resposta em até{' '}
+                  <strong>5 dias úteis</strong>.
                 </p>
               </section>
             </div>

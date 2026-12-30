@@ -7,8 +7,6 @@ import { supabase } from '../supabase';
 import { useNetwork } from '../contexts/NetworkContext';
 import { generateTopicIllustration } from '../services/imageService';
 import { useUser } from '../contexts/UserContext';
-import { useAccess, Feature } from '../lib/planAccess';
-import { UpgradeModal } from '../components/UpgradeModal';
 import { calculateNextReview } from '../lib/srs';
 import { linkLessonToTheme } from '../lib/examIntelligence';
 import { useToast } from '../components/Toast';
@@ -54,7 +52,6 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
   const { isOnline } = useNetwork();
   const { session, profile } = useUser();
   const { showToast } = useToast();
-  const { canAccess } = useAccess();
 
   const [name, setName] = useState('');
   const [specialty, setSpecialty] = useState('');
@@ -74,7 +71,6 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
   const [selfEvaluation, setSelfEvaluation] = useState<'confiante' | 'razoavel' | 'revisar' | ''>('');
   const [availableAreas, setAvailableAreas] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
-  const [showUpgradeModal, setShowUpgradeModal] = useState(false);
 
   useEffect(() => {
     const areas = profile?.especialidades || session?.user.user_metadata?.specialties || [];
@@ -203,23 +199,6 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
         return;
       }
 
-      if (!canAccess(Feature.UNLIMITED_TOPICS)) {
-        const { count, error: countError } = await supabase
-          .from('themes')
-          .select('*', { count: 'exact', head: true })
-          .eq('user_id', userId);
-
-        if (countError) {
-          showToast('Erro ao verificar limite do plano. Tente novamente.', 'error');
-          return;
-        }
-
-        if (count !== null && count >= 10) {
-          setShowUpgradeModal(true);
-          return;
-        }
-      }
-
       const t = studyMode === 'questions' ? parsedTotal : 0;
       const c = studyMode === 'questions' ? parsedCorrect : 0;
 
@@ -262,10 +241,6 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
       }
 
       if (themeError) {
-        if (themeError.message?.includes('Limite do plano gratuito')) {
-          setShowUpgradeModal(true);
-          return;
-        }
         if (themeError.message?.includes('fetch') || themeError.message?.includes('connection') || !isOnline) {
           showToast('Erro de conexão. Verifique sua internet e tente novamente.', 'error');
           return;
@@ -577,14 +552,6 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
           </button>
         </div>
       </div>
-
-      <UpgradeModal
-        isOpen={showUpgradeModal}
-        onClose={() => setShowUpgradeModal(false)}
-        onNavigate={onNavigate}
-        title="Limite de Temas Atingido"
-        description="No plano gratuito você pode criar até 10 temas ativos. Faça upgrade para criar temas ilimitados."
-      />
     </PageLayout>
   );
 };

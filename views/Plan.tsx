@@ -28,7 +28,6 @@ import { MedcofScheduleList } from '../components/strategy/MedcofScheduleList';
 import { ExamXRayPanel } from '../components/strategy/ExamXRayPanel';
 import { GuidedStudyModal } from '../components/strategy/GuidedStudyModal';
 import { PrevalenceBadge } from '../components/strategy/PrevalenceBadge';
-import { UpgradeModal } from '../components/UpgradeModal';
 import { subscribeStudyStoreUpdates } from '../lib/studySyncBus';
 
 interface Props {
@@ -69,7 +68,6 @@ const Plan: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
   const [routeFilter, setRouteFilter] = useState<RouteQuickFilter>('todos');
   const [showAllQueue, setShowAllQueue] = useState(false);
   const [guidedLesson, setGuidedLesson] = useState<EvaluatedLesson | null>(null);
-  const [showUpgradeModal, setShowUpgradeModal] = useState(false);
 
   const [rawThemes, setRawThemes] = useState<StudentThemeRow[]>([]);
   const [themes, setThemes] = useState<Theme[]>([]);
@@ -1049,20 +1047,11 @@ const Plan: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
         lesson={guidedLesson}
         targetAccuracy={strategyState.targetAccuracy}
         examDate={profile?.data_prova || null}
-        onLimitReached={() => setShowUpgradeModal(true)}
         onCompleted={async (res) => {
           if (res.strategyState) setStrategyState(res.strategyState);
           await refreshUserData();
           await fetchThemes();
         }}
-      />
-
-      <UpgradeModal
-        isOpen={showUpgradeModal}
-        onClose={() => setShowUpgradeModal(false)}
-        onNavigate={onNavigate}
-        title="Limite de Temas Atingido"
-        description="No plano gratuito você pode criar até 10 temas ativos. Faça upgrade para registrar temas ilimitados."
       />
     </PageLayout>
   );

@@ -21,7 +21,6 @@ import {
 import { GuidedStudyModal } from '../components/strategy/GuidedStudyModal';
 import { PrevalenceBadge } from '../components/strategy/PrevalenceBadge';
 import { MockExamModal } from '../components/exams/MockExamModal';
-import { UpgradeModal } from '../components/UpgradeModal';
 import { useToast } from '../components/Toast';
 import {
   computeMockExamStats,
@@ -59,7 +58,6 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
   const [strategyState, setStrategyState] = useState(() => loadExamStrategy());
   const [skippedIds, setSkippedIds] = useState<string[]>(() => getSkippedLessonIdsToday());
   const [guidedLesson, setGuidedLesson] = useState<EvaluatedLesson | null>(null);
-  const [showUpgradeModal, setShowUpgradeModal] = useState(false);
   const [mockExams, setMockExams] = useState<MockExamEntry[]>(() => loadMockExams());
   const [mockModalOpen, setMockModalOpen] = useState(false);
   const [mockPreset, setMockPreset] = useState<Partial<AddMockExamInput> | null>(null);
@@ -904,7 +902,6 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
         lesson={guidedLesson}
         targetAccuracy={targetAccuracy}
         examDate={profile?.data_prova || null}
-        onLimitReached={() => setShowUpgradeModal(true)}
         onCompleted={async (res) => {
           if (res.strategyState) setStrategyState(res.strategyState);
           await refreshUserData();
@@ -917,14 +914,6 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
         preset={mockPreset}
         targetAccuracy={targetAccuracy}
         onSaved={() => setMockExams(loadMockExams())}
-      />
-
-      <UpgradeModal
-        isOpen={showUpgradeModal}
-        onClose={() => setShowUpgradeModal(false)}
-        onNavigate={onNavigate}
-        title="Limite de Temas Atingido"
-        description="No plano gratuito você pode criar até 10 temas ativos. Faça upgrade para registrar temas ilimitados."
       />
     </PageLayout>
   );

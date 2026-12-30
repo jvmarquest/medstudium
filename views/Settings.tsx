@@ -5,7 +5,6 @@ import { View } from '../types';
 import { Navbar, Header } from '../components/Layout';
 import { PageLayout } from '../components/PageLayout';
 import { useUser } from '../contexts/UserContext';
-import { SubscriptionStatusCard } from '../components/SubscriptionStatusCard';
 import { ModalBase } from '../components/ModalBase';
 import { useToast } from '../components/Toast';
 import { exportUserData, downloadJsonFile, deleteUserAccount, importFullBackup } from '../lib/lgpd';
@@ -450,19 +449,6 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
     onNavigate(View.ONBOARDING);
   };
 
-  const handleSyncSubscription = async () => {
-    if (loading) return;
-    setLoading(true);
-    try {
-      await refreshProfile();
-      showToast('Status da assinatura sincronizado!', 'success');
-    } catch {
-      showToast('Erro ao sincronizar assinatura.', 'error');
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const header = (
     <Header title="Configurações" subtitle="Perfil & Preferências" onHistory={onHistory} />
   );
@@ -739,11 +725,8 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
         )}
           </div>
 
-          {/* Coluna direita: Meu Plano, Aparência, Conta, LGPD, Jurídico */}
+          {/* Coluna direita: Aparência, Conta, LGPD, Jurídico */}
           <div className="xl:col-span-5 space-y-6">
-        {/* Meu Plano */}
-        <SubscriptionStatusCard onNavigate={onNavigate} />
-
         {/* Aparência */}
         <section>
           <h3 className="text-slate-500 text-[11px] font-bold uppercase tracking-wider px-2 pb-2">Aparência</h3>
@@ -846,27 +829,6 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
 
             <button
               type="button"
-              onClick={handleSyncSubscription}
-              className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors"
-            >
-              <div className="flex items-center gap-4">
-                <div className="size-10 flex items-center justify-center rounded-lg bg-[#FFF1F2] text-primary-dark dark:bg-[#300809] dark:text-primary-light">
-                  <span className="material-symbols-outlined" aria-hidden="true">sync</span>
-                </div>
-                <div className="text-left">
-                  <p className="font-medium text-slate-900 dark:text-white">Sincronizar Assinatura</p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Atualizar status do plano</p>
-                </div>
-              </div>
-              {loading ? (
-                <span className="material-symbols-outlined animate-spin text-slate-400" aria-hidden="true">refresh</span>
-              ) : (
-                <span className="material-symbols-outlined text-slate-400" aria-hidden="true">chevron_right</span>
-              )}
-            </button>
-
-            <button
-              type="button"
               onClick={() => setIsResetting(true)}
               className="flex items-center justify-between p-4 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors"
             >
@@ -908,7 +870,6 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
             <div className="flex flex-wrap gap-x-5 gap-y-2 text-sm font-semibold">
               <Link to="/termos" className="text-primary-dark dark:text-primary-light hover:underline">Termos de Uso</Link>
               <Link to="/privacidade" className="text-primary-dark dark:text-primary-light hover:underline">Política de Privacidade (LGPD)</Link>
-              <Link to="/reembolso" className="text-primary-dark dark:text-primary-light hover:underline">Cancelamento e Reembolso (CDC)</Link>
             </div>
 
             <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1 leading-relaxed border-t border-slate-100 dark:border-slate-800 pt-3">

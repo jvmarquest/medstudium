@@ -20,7 +20,6 @@ import { ModalBase } from '../components/ModalBase';
 import { useToast } from '../components/Toast';
 import { GuidedStudyModal } from '../components/strategy/GuidedStudyModal';
 import { PrevalenceBadge } from '../components/strategy/PrevalenceBadge';
-import { UpgradeModal } from '../components/UpgradeModal';
 import { subscribeStudyStoreUpdates } from '../lib/studySyncBus';
 
 interface Props {
@@ -43,7 +42,6 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
   const [strategyState, setStrategyState] = useState(() => loadExamStrategy());
   const [skippedIds, setSkippedIds] = useState<string[]>(() => getSkippedLessonIdsToday());
   const [guidedLesson, setGuidedLesson] = useState<EvaluatedLesson | null>(null);
-  const [showUpgradeModal, setShowUpgradeModal] = useState(false);
 
   // Review Modal State (for existing SRS themes)
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
@@ -834,20 +832,11 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
         lesson={guidedLesson}
         targetAccuracy={targetAccuracy}
         examDate={profile?.data_prova || null}
-        onLimitReached={() => setShowUpgradeModal(true)}
         onCompleted={async (res) => {
           if (res.strategyState) setStrategyState(res.strategyState);
           await refreshUserData();
           await fetchDailyData();
         }}
-      />
-
-      <UpgradeModal
-        isOpen={showUpgradeModal}
-        onClose={() => setShowUpgradeModal(false)}
-        onNavigate={onNavigate}
-        title="Limite de Temas Atingido"
-        description="No plano gratuito você pode criar até 10 temas ativos. Faça upgrade para registrar temas ilimitados."
       />
     </PageLayout>
   );

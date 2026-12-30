@@ -6,7 +6,6 @@ import { PageLayout } from '../components/PageLayout';
 import { ModalBase } from '../components/ModalBase';
 import { supabase } from '../supabase';
 import { useUser } from '../contexts/UserContext';
-import { useAccess, Feature } from '../lib/planAccess';
 import {
   computeAnalytics,
   type AnalyticsPeriod,
@@ -47,7 +46,6 @@ const Analytics: React.FC<Props> = ({ onNavigate, onHistory }) => {
   const navigate = useNavigate();
   const location = useLocation();
   const { session, profile, dataVersion } = useUser();
-  const { canAccess } = useAccess();
 
   const [activeTab, setActiveTab] = useState<AnalyticsTab>(() => parseAnalyticsTab(location.search));
   const [incomingPreset, setIncomingPreset] = useState<Partial<AddMockExamInput> | null>(null);
@@ -177,46 +175,6 @@ const Analytics: React.FC<Props> = ({ onNavigate, onHistory }) => {
       }),
     [rawThemes, strategyState, targetAccuracy]
   );
-
-  // Gate de recurso Premium (preservado)
-  if (!loading && !canAccess(Feature.ADVANCED_ANALYTICS)) {
-    return (
-      <PageLayout
-        activeView={View.ANALYTICS}
-        onNavigate={onNavigate}
-        header={
-          <Header
-            title="Estatísticas"
-            subtitle="Recurso Premium"
-            onCalendar={() => onNavigate(View.PLAN)}
-            onHistory={onHistory}
-          />
-        }
-        bottomNav={<Navbar currentView={View.ANALYTICS} onNavigate={onNavigate} />}
-      >
-        <div className="flex flex-col items-center justify-center p-8 text-center bg-surface-light dark:bg-card-dark m-4 sm:mx-auto sm:max-w-lg rounded-3xl shadow-xl dark:shadow-card-dark border border-border-light dark:border-border-dark">
-          <div className="size-20 bg-[#FFF1F2] dark:bg-[#300809] rounded-full flex items-center justify-center mb-6 border border-primary/20">
-            <span className="material-symbols-outlined text-4xl text-primary-dark dark:text-primary-light" aria-hidden="true">
-              lock
-            </span>
-          </div>
-          <h2 className="font-display text-2xl font-bold text-ink dark:text-[#F5F5F7] mb-2">
-            Estatísticas Avançadas
-          </h2>
-          <p className="text-ink-secondary dark:text-text-secondary mb-8 max-w-sm text-sm leading-relaxed">
-            Desbloqueie evolução temporal, mapa de constância, distribuição SRS e priorização de temas com o plano Premium.
-          </p>
-          <button
-            type="button"
-            onClick={() => onNavigate(View.PREMIUM)}
-            className="bg-primary hover:bg-primary-dark text-white font-display font-bold py-3 px-8 rounded-full transition-all shadow-glow-primary"
-          >
-            Desbloquear Premium
-          </button>
-        </div>
-      </PageLayout>
-    );
-  }
 
   const { kpis } = summary;
   const heroAcc = kpis.generalAccuracy;

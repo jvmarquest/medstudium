@@ -3,7 +3,6 @@ import { Routes, Route, useNavigate, useLocation, Navigate, useParams } from 're
 import { NetworkProvider } from './contexts/NetworkContext';
 import { UserProvider, useUser } from './contexts/UserContext';
 import { View } from './types';
-import Premium from './views/Premium';
 import Dashboard from './views/Dashboard';
 import ReviewList from './views/ReviewList';
 import Plan from './views/Plan';
@@ -15,12 +14,9 @@ import AddTheme from './views/AddTheme';
 import ThemeDetails from './views/ThemeDetails';
 import Auth from './views/Auth';
 import Onboarding from './views/Onboarding';
-import ManageSubscription from './views/ManageSubscription';
 import LegalPage from './views/LegalPage';
-import { FreePlanBanner } from './components/FreePlanBanner';
-import { LifetimeSuccessModal } from './components/LifetimeSuccessModal';
 import { HistoryModal } from './components/HistoryModal';
-import { ToastProvider, useToast } from './components/Toast';
+import { ToastProvider } from './components/Toast';
 import { supabase } from './supabase';
 import { PlanProvider, usePlan } from './lib/planContext';
 import { AppShellProvider } from './contexts/AppShellContext';
@@ -132,7 +128,6 @@ const RequireAuth: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 
 const AppContent: React.FC = () => {
   const navigate = useNavigate();
-  const { showToast } = useToast();
 
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
     try {
@@ -144,12 +139,10 @@ const AppContent: React.FC = () => {
     return true;
   });
 
-  const { loading: userLoading, refreshUserData, session } = useUser();
+  const { loading: userLoading, session } = useUser();
   const { loading: planLoading } = usePlan();
 
   const [loadingAuth, setLoadingAuth] = useState<boolean>(true);
-  const [showLifetimeModal, setShowLifetimeModal] = useState(false);
-  const [successPlanType, setSuccessPlanType] = useState<'monthly' | 'lifetime' | 'free'>('lifetime');
   const [showHistory, setShowHistory] = useState(false);
 
   // Timeout global de segurança para inicialização
@@ -181,45 +174,6 @@ const AppContent: React.FC = () => {
     }
   }, [isDarkMode]);
 
-  // Billing redirects sem alert() nativo
-  useEffect(() => {
-    const path = window.location.pathname;
-    if (path === '/billing/success') {
-      navigate('/inicio', { replace: true });
-      const handleBillingSuccess = async () => {
-        try {
-          await supabase.auth.refreshSession();
-          let syncAttempts = 0;
-          while (syncAttempts < 10) {
-            await refreshUserData();
-            const { data: { user } } = await supabase.auth.getUser();
-            if (user) {
-              const { data: p } = await supabase
-                .from('profiles')
-                .select('plan, is_premium')
-                .eq('id', user.id)
-                .maybeSingle();
-              if (p && (p.plan === 'monthly' || p.plan === 'lifetime' || p.is_premium)) {
-                setSuccessPlanType((p.plan as 'monthly' | 'lifetime' | 'free') || 'monthly');
-                setShowLifetimeModal(true);
-                return;
-              }
-            }
-            syncAttempts++;
-            await new Promise((r) => window.setTimeout(r, 2000));
-          }
-          showToast('Pagamento recebido! A atualização do plano pode levar alguns instantes.', 'info', 6000);
-        } catch {
-          showToast('Não foi possível confirmar o pagamento agora. Tente sincronizar em Configurações.', 'error', 6000);
-        }
-      };
-      handleBillingSuccess();
-    } else if (path === '/billing/cancel') {
-      navigate('/inicio', { replace: true });
-      showToast('Pagamento cancelado. Nenhuma cobrança foi realizada.', 'info', 5000);
-    }
-  }, [navigate, refreshUserData, showToast]);
-
   const navigateTo = useCallback(
     (view: View, themeId?: string) => {
       switch (view) {
@@ -231,11 +185,11 @@ const AppContent: React.FC = () => {
         case View.ANALYTICS: navigate('/desempenho'); break;
         case View.ACHIEVEMENTS: navigate('/conquistas'); break;
         case View.SETTINGS: navigate('/configuracoes'); break;
-        case View.MANAGE_SUBSCRIPTION: navigate('/assinatura'); break;
+        case View.MANAGE_SUBSCRIPTION: navigate('/inicio'); break;
         case View.ADD_THEME: navigate('/novo-tema'); break;
         case View.THEME_DETAILS: themeId ? navigate(`/tema/${themeId}`) : navigate('/plano'); break;
         case View.ONBOARDING: navigate('/boas-vindas'); break;
-        case View.PREMIUM: navigate('/premium'); break;
+        case View.PREMIUM: navigate('/inicio'); break;
         case View.LANDING: navigate('/entrar'); break;
         case View.FOCUS: themeId ? navigate(`/foco/${themeId}`) : navigate('/foco'); break;
         default: navigate('/inicio');
@@ -267,16 +221,6 @@ const AppContent: React.FC = () => {
       openHistory={() => setShowHistory(true)}
     >
       <div className="flex flex-col h-[100dvh] w-full overflow-hidden bg-background-light dark:bg-background-dark pt-safe">
-        <FreePlanBanner onNavigate={navigateTo} />
-        <LifetimeSuccessModal
-          isOpen={showLifetimeModal}
-          planType={successPlanType}
-          onClose={() => {
-            setShowLifetimeModal(false);
-            navigate('/inicio');
-          }}
-        />
-
         <div className="flex-1 min-h-0">
           <Routes>
             {/* Public Routes */}
@@ -296,13 +240,13 @@ const AppContent: React.FC = () => {
             <Route path="/simulados" element={<Navigate to="/desempenho?tab=simulados" replace />} />
             <Route path="/conquistas" element={<RequireAuth><Achievements onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
             <Route path="/configuracoes" element={<RequireAuth><Settings onNavigate={navigateTo} isDarkMode={isDarkMode} onToggleTheme={() => setIsDarkMode((d) => !d)} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
-            <Route path="/assinatura" element={<RequireAuth><ManageSubscription onNavigate={navigateTo} /></RequireAuth>} />
+            <Route path="/assinatura" element={<Navigate to="/inicio" replace />} />
             <Route path="/novo-tema" element={<RequireAuth><AddTheme onNavigate={navigateTo} onBack={handleGoBack} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
             <Route path="/tema/:id" element={<RequireAuth><ThemeDetailsWrapper onNavigate={navigateTo} onHistory={() => setShowHistory(true)} /></RequireAuth>} />
 
-            {/* Onboarding & Premium */}
+            {/* Onboarding */}
             <Route path="/boas-vindas" element={<RequireAuth><Onboarding onNavigate={navigateTo} /></RequireAuth>} />
-            <Route path="/premium" element={<RequireAuth><Premium onNavigate={navigateTo} onBack={handleGoBack} /></RequireAuth>} />
+            <Route path="/premium" element={<Navigate to="/inicio" replace />} />
 
             {/* Focus Mode */}
             <Route path="/foco/:id" element={<RequireAuth><FocusModeWrapper onNavigate={navigateTo} onExit={handleGoBack} /></RequireAuth>} />
