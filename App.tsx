@@ -16,7 +16,6 @@ import ThemeDetails from './views/ThemeDetails';
 import Auth from './views/Auth';
 import Onboarding from './views/Onboarding';
 import ManageSubscription from './views/ManageSubscription';
-import LandingPage from './views/LandingPage';
 import LegalPage from './views/LegalPage';
 import { FreePlanBanner } from './components/FreePlanBanner';
 import { LifetimeSuccessModal } from './components/LifetimeSuccessModal';
@@ -237,7 +236,7 @@ const AppContent: React.FC = () => {
         case View.THEME_DETAILS: themeId ? navigate(`/tema/${themeId}`) : navigate('/plano'); break;
         case View.ONBOARDING: navigate('/boas-vindas'); break;
         case View.PREMIUM: navigate('/premium'); break;
-        case View.LANDING: navigate('/'); break;
+        case View.LANDING: navigate('/entrar'); break;
         case View.FOCUS: themeId ? navigate(`/foco/${themeId}`) : navigate('/foco'); break;
         default: navigate('/inicio');
       }
@@ -281,9 +280,9 @@ const AppContent: React.FC = () => {
         <div className="flex-1 min-h-0">
           <Routes>
             {/* Public Routes */}
-            <Route path="/" element={!session ? <LandingPage onNavigate={navigateTo} /> : <Navigate to="/inicio" />} />
-            <Route path="/entrar" element={!session ? <Auth mode={View.LOGIN} onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/cadastro')} onBack={() => navigate('/')} /> : <Navigate to="/inicio" />} />
-            <Route path="/cadastro" element={!session ? <Auth mode={View.SIGNUP} onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/entrar')} onBack={() => navigate('/')} /> : <Navigate to="/inicio" />} />
+            <Route path="/" element={!session ? <Navigate to="/entrar" replace /> : <Navigate to="/inicio" replace />} />
+            <Route path="/entrar" element={!session ? <Auth mode={View.LOGIN} onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/cadastro')} /> : <Navigate to="/inicio" replace />} />
+            <Route path="/cadastro" element={!session ? <Auth mode={View.SIGNUP} onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/entrar')} /> : <Navigate to="/inicio" replace />} />
             <Route path="/redefinir-senha" element={<Auth mode="recovery" onAuthSuccess={() => navigate('/inicio')} onToggleMode={() => navigate('/entrar')} onBack={() => navigate('/entrar')} />} />
             <Route path="/termos" element={<LegalPage doc="termos" />} />
             <Route path="/privacidade" element={<LegalPage doc="privacidade" />} />
