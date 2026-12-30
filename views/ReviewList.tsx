@@ -21,6 +21,7 @@ import { useToast } from '../components/Toast';
 import { GuidedStudyModal } from '../components/strategy/GuidedStudyModal';
 import { PrevalenceBadge } from '../components/strategy/PrevalenceBadge';
 import { UpgradeModal } from '../components/UpgradeModal';
+import { subscribeStudyStoreUpdates } from '../lib/studySyncBus';
 
 interface Props {
   onNavigate: (view: View, themeId?: string) => void;
@@ -73,19 +74,28 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
     tomorrowDate.setDate(tomorrowDate.getDate() + 1);
     const tomorrowStr = tomorrowDate.toISOString().split('T')[0];
 
-    const { data: allThemesData } = await supabase
+    const { data: allThemesData, error: themesError } = await supabase
       .from('themes')
       .select('*')
       .eq('user_id', activeSession.user.id);
 
+    if (themesError) {
+      showToast('Erro ao carregar temas para revisão.', 'error');
+      return;
+    }
+
     const safeAllThemes = (allThemesData || []) as any[];
     setAllStudentThemes(safeAllThemes as StudentThemeRow[]);
 
-    const { data: reviewsToday } = await supabase
+    const { data: reviewsToday, error: reviewsTodayError } = await supabase
       .from('reviews')
       .select('theme_id')
       .eq('user_id', activeSession.user.id)
       .eq('data_realizada', todayStr);
+
+    if (reviewsTodayError) {
+      showToast('Erro ao carregar revisões de hoje.', 'error');
+    }
 
     const reviewedThemeIds = (reviewsToday || []).map((r: any) => r.theme_id);
 
@@ -148,6 +158,15 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
       setWeeklyDays(profile.dias_disponiveis_semana);
     }
   };
+
+  useEffect(() => {
+    const syncStores = () => {
+      setStrategyState(loadExamStrategy());
+      setSkippedIds(getSkippedLessonIdsToday());
+    };
+    syncStores();
+    return subscribeStudyStoreUpdates(syncStores);
+  }, [dataVersion]);
 
   useEffect(() => {
     setStrategyState(loadExamStrategy());
@@ -214,6 +233,12 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
   const handleSaveReview = async () => {
     if (!activeTheme) return;
 
+    const userId = session?.user?.id;
+    if (!userId) {
+      showToast('Sessão expirada. Faça login novamente.', 'error');
+      return;
+    }
+
     if (reviewMode === 'free' && !selfEvaluation) {
       showToast('Selecione como você se sentiu nesta revisão.', 'warning');
       return;
@@ -252,23 +277,50 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
       localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
       const todayStr = localDate.toISOString().split('T')[0];
 
-      await supabase.from('reviews').insert({
-        theme_id: activeTheme.id,
-        user_id: session?.user.id,
-        data_prevista: activeTheme.nextReview || todayStr,
-        data_realizada: todayStr,
-        taxa_acerto: accuracy,
-        dificuldade_resultante: srsResult.difficulty,
-      });
+      const { data: pendingReviews, error: pendingError } = await supabase
+        .from('reviews')
+        .select('id')
+        .eq('theme_id', activeTheme.id)
+        .eq('user_id', userId)
+        .is('data_realizada', null)
+        .lte('data_prevista', todayStr)
+        .order('data_prevista', { ascending: true })
+        .limit(1);
 
-      await supabase.from('theme_reviews').insert({
-        user_id: session?.user.id,
+      if (pendingError) throw pendingError;
+
+      if (pendingReviews && pendingReviews.length > 0) {
+        const { error: revUpdateError } = await supabase
+          .from('reviews')
+          .update({
+            data_realizada: todayStr,
+            taxa_acerto: accuracy,
+            dificuldade_resultante: srsResult.difficulty,
+          })
+          .eq('id', pendingReviews[0].id)
+          .eq('user_id', userId);
+        if (revUpdateError) throw revUpdateError;
+      } else {
+        const { error: revInsertError } = await supabase.from('reviews').insert({
+          theme_id: activeTheme.id,
+          user_id: userId,
+          data_prevista: activeTheme.nextReview || todayStr,
+          data_realizada: todayStr,
+          taxa_acerto: accuracy,
+          dificuldade_resultante: srsResult.difficulty,
+        });
+        if (revInsertError) throw revInsertError;
+      }
+
+      const { error: historyInsertError } = await supabase.from('theme_reviews').insert({
+        user_id: userId,
         theme_id: activeTheme.id,
         total_questions: q,
         correct_answers: c,
         accuracy_percent: accuracy,
         difficulty: srsResult.difficulty,
       });
+      if (historyInsertError) throw historyInsertError;
 
       const newTotal = (activeTheme.questionsTotal || 0) + q;
       const newCorrect = (activeTheme.questionsCorrect || 0) + c;
@@ -291,13 +343,29 @@ const ReviewList: React.FC<Props> = ({ onNavigate, onHistory }) => {
       };
       if (reviewMode === 'free') updatePayload.self_evaluation = selfEvaluation;
 
-      const { error: updateError } = await supabase.from('themes').update(updatePayload).eq('id', activeTheme.id);
+      const { error: updateError } = await supabase
+        .from('themes')
+        .update(updatePayload)
+        .eq('id', activeTheme.id)
+        .eq('user_id', userId);
       if (updateError) {
         const fallbackPayload = { ...updatePayload };
         delete fallbackPayload.study_mode;
         delete fallbackPayload.self_evaluation;
-        const { error: fallbackError } = await supabase.from('themes').update(fallbackPayload).eq('id', activeTheme.id);
+        const { error: fallbackError } = await supabase
+          .from('themes')
+          .update(fallbackPayload)
+          .eq('id', activeTheme.id)
+          .eq('user_id', userId);
         if (fallbackError) throw fallbackError;
+      }
+
+      const { error: prefsSyncError } = await supabase
+        .from('user_preferences')
+        .update({ last_sync_at: new Date().toISOString() })
+        .eq('user_id', userId);
+      if (prefsSyncError && import.meta.env.DEV) {
+        console.warn('[ReviewList] Falha ao atualizar last_sync_at:', prefsSyncError.message);
       }
 
       setReviewModalOpen(false);

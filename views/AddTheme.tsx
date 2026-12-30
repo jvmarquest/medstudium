@@ -155,8 +155,8 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
     return target.toLocaleDateString('pt-BR', { day: 'numeric', month: 'numeric' });
   }, [preview.srs.nextReviewDate]);
 
-  const persistSuccess = async (themeId: string, userId: string) => {
-    await supabase.from('reviews').insert({
+  const persistSuccess = async (themeId: string, userId: string): Promise<string | null> => {
+    const { error: reviewError } = await supabase.from('reviews').insert({
       theme_id: themeId,
       user_id: userId,
       data_prevista: preview.srs.nextReviewDate,
@@ -166,10 +166,18 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
 
     generateTopicIllustration(name.trim(), themeId).catch(() => {});
 
-    await supabase
+    const { error: syncError } = await supabase
       .from('user_preferences')
       .update({ last_sync_at: new Date().toISOString() })
       .eq('user_id', userId);
+
+    if (reviewError) {
+      return 'Tema salvo, mas não foi possível agendar a revisão inicial.';
+    }
+    if (syncError && import.meta.env.DEV) {
+      console.warn('[AddTheme] Falha ao atualizar last_sync_at:', syncError.message);
+    }
+    return null;
   };
 
   const handleSubmit = async () => {
@@ -188,23 +196,28 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
 
     setLoading(true);
     try {
+      const { data: userData, error: userError } = await supabase.auth.getUser();
+      const userId = userData?.user?.id;
+      if (userError || !userId) {
+        showToast('Sessão expirada. Faça login novamente.', 'error');
+        return;
+      }
+
       if (!canAccess(Feature.UNLIMITED_TOPICS)) {
-        const { count } = await supabase
+        const { count, error: countError } = await supabase
           .from('themes')
           .select('*', { count: 'exact', head: true })
-          .eq('user_id', session?.user.id);
+          .eq('user_id', userId);
+
+        if (countError) {
+          showToast('Erro ao verificar limite do plano. Tente novamente.', 'error');
+          return;
+        }
 
         if (count !== null && count >= 10) {
           setShowUpgradeModal(true);
           return;
         }
-      }
-
-      const { data: userData } = await supabase.auth.getUser();
-      const userId = userData?.user?.id;
-      if (!userId) {
-        showToast('Sessão expirada. Faça login novamente.', 'error');
-        return;
       }
 
       const t = studyMode === 'questions' ? parsedTotal : 0;
@@ -269,8 +282,12 @@ const AddTheme: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
         if (linkedLessonId) {
           linkLessonToTheme(linkedLessonId, themeData.id);
         }
-        await persistSuccess(themeData.id, userId);
-        showToast('Tema salvo e revisão agendada!', 'success');
+        const warning = await persistSuccess(themeData.id, userId);
+        if (warning) {
+          showToast(warning, 'warning');
+        } else {
+          showToast('Tema salvo e revisão agendada!', 'success');
+        }
         onNavigate(View.DASHBOARD);
       }
     } finally {

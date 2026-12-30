@@ -29,6 +29,7 @@ import {
   type AddMockExamInput,
   type MockExamEntry,
 } from '../lib/mockExams';
+import { subscribeStudyStoreUpdates } from '../lib/studySyncBus';
 
 interface Props {
   onNavigate: (view: View, themeId?: string) => void;
@@ -71,6 +72,16 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
   };
 
   useEffect(() => {
+    const syncStores = () => {
+      setStrategyState(loadExamStrategy());
+      setSkippedIds(getSkippedLessonIdsToday());
+      setMockExams(loadMockExams());
+    };
+    syncStores();
+    return subscribeStudyStoreUpdates(syncStores);
+  }, [dataVersion]);
+
+  useEffect(() => {
     const fetchData = async () => {
       setLoadingThemes(true);
       try {
@@ -95,23 +106,22 @@ const Dashboard: React.FC<Props> = ({ onNavigate, onHistory }) => {
 
         if (!session?.user) return;
 
-        const { data: prefs } = await supabase
-          .from('user_preferences')
-          .select('dias_disponiveis_semana, sexo')
-          .eq('user_id', session.user.id)
-          .maybeSingle();
-
-        const daysPerWeek = prefs?.dias_disponiveis_semana || 5;
+        const daysPerWeek = profile?.dias_disponiveis_semana || 5;
         setWeeklyDays(daysPerWeek);
 
         const localDate = new Date();
         localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
         const todayStr = localDate.toISOString().split('T')[0];
 
-        const { data } = await supabase
+        const { data, error: themesError } = await supabase
           .from('themes')
           .select('*')
           .eq('user_id', session.user.id);
+
+        if (themesError) {
+          showToast('Não foi possível carregar seus temas agora. Tente novamente.', 'error');
+          return;
+        }
 
         const rows = (data || []) as StudentThemeRow[];
         setAllStudentThemes(rows);

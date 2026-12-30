@@ -4,6 +4,7 @@ import { useUser } from '../contexts/UserContext';
 import { isUserPremium } from '../lib/premiumUtils';
 import { View } from '../types';
 import { supabase, isLocalMode } from '../supabase';
+import { extractFunctionErrorMessage } from '../lib/checkout';
 import { ModalBase } from './ModalBase';
 
 interface Props {
@@ -30,8 +31,17 @@ export const SubscriptionStatusCard: React.FC<Props> = ({ onNavigate }) => {
         setProcessing(true);
         try {
             const { data, error } = await supabase.functions.invoke('cancel-subscription');
-            if (error) throw error;
-            if (data && !data.success) throw new Error(data.error);
+            if (error) {
+                throw new Error(
+                    await extractFunctionErrorMessage(
+                        error,
+                        'Erro ao cancelar assinatura. Tente novamente.'
+                    )
+                );
+            }
+            if (data && !data.success) {
+                throw new Error(data.error || 'Erro ao cancelar assinatura. Tente novamente.');
+            }
 
             const ref = data?.protocol || `MS-${Date.now().toString(36).toUpperCase()}`;
             setProtocolCode(ref);
@@ -39,7 +49,10 @@ export const SubscriptionStatusCard: React.FC<Props> = ({ onNavigate }) => {
             setShowCancelModal(false);
             setShowSuccessModal(true);
         } catch (err: any) {
-            const msg = err?.message || 'Erro ao cancelar assinatura. Tente novamente.';
+            const msg = await extractFunctionErrorMessage(
+                err,
+                'Erro ao cancelar assinatura. Tente novamente.'
+            );
             setErrorMessage(msg);
             setShowCancelModal(false);
             setShowErrorModal(true);

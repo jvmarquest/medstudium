@@ -2,7 +2,7 @@ import React, { useMemo } from 'react';
 import { Theme, View } from '../types';
 import { Header, Navbar } from '../components/Layout';
 import { PageLayout } from '../components/PageLayout';
-import { supabase } from '../supabase';
+import { supabase, isLocalMode } from '../supabase';
 import { useNetwork } from '../contexts/NetworkContext';
 import { useUser } from '../contexts/UserContext';
 import { calculateNextReview, previewNextIntervals } from '../lib/srs';
@@ -34,13 +34,20 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
   const fetchHistory = async () => {
     const { data: { session } } = await supabase.auth.getSession();
     if (session?.user && themeId) {
-      const { data: historyData } = await supabase
+      const { data: historyData, error: historyError } = await supabase
         .from('theme_reviews')
         .select('*')
         .eq('theme_id', themeId)
         .eq('user_id', session.user.id)
         .order('created_at', { ascending: false })
         .limit(5);
+
+      if (historyError) {
+        if (import.meta.env.DEV) {
+          console.warn('[ThemeDetails] Erro ao carregar histórico:', historyError.message);
+        }
+        return;
+      }
 
       if (historyData) {
         setReviewHistory(historyData);
@@ -56,11 +63,18 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
       }
 
       setLoading(true);
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('themes')
         .select('*')
         .eq('id', themeId)
         .maybeSingle();
+
+      if (error) {
+        showToast('Erro ao carregar detalhes do tema.', 'error');
+        setTheme(null);
+        setLoading(false);
+        return;
+      }
 
       if (data) {
         setTheme({
@@ -143,32 +157,40 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
       });
 
       const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      if (!session?.user) {
+        showToast('Sessão expirada. Faça login novamente.', 'error');
+        return;
+      }
 
       const localDate = new Date();
       localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
       const todayStr = localDate.toISOString().split('T')[0];
 
-      const { data: pendingReviews } = await supabase
+      const { data: pendingReviews, error: pendingError } = await supabase
         .from('reviews')
         .select('*')
         .eq('theme_id', theme.id)
+        .eq('user_id', session.user.id)
         .is('data_realizada', null)
         .lte('data_prevista', todayStr)
         .order('data_prevista', { ascending: true })
         .limit(1);
 
+      if (pendingError) throw pendingError;
+
       if (pendingReviews && pendingReviews.length > 0) {
-        await supabase
+        const { error: revUpdateError } = await supabase
           .from('reviews')
           .update({
             data_realizada: todayStr,
             taxa_acerto: sessionAccuracy,
             dificuldade_resultante: srsResult.difficulty,
           })
-          .eq('id', pendingReviews[0].id);
+          .eq('id', pendingReviews[0].id)
+          .eq('user_id', session.user.id);
+        if (revUpdateError) throw revUpdateError;
       } else {
-        await supabase.from('reviews').insert({
+        const { error: revInsertError } = await supabase.from('reviews').insert({
           theme_id: theme.id,
           user_id: session.user.id,
           data_prevista: todayStr,
@@ -176,9 +198,10 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
           taxa_acerto: sessionAccuracy,
           dificuldade_resultante: srsResult.difficulty,
         });
+        if (revInsertError) throw revInsertError;
       }
 
-      await supabase.from('theme_reviews').insert({
+      const { error: historyInsertError } = await supabase.from('theme_reviews').insert({
         user_id: session.user.id,
         theme_id: theme.id,
         total_questions: q,
@@ -186,6 +209,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         accuracy_percent: sessionAccuracy,
         difficulty: srsResult.difficulty,
       });
+      if (historyInsertError) throw historyInsertError;
 
       const newTotal = (theme.questionsTotal || 0) + q;
       const newCorrectTotal = (theme.questionsCorrect || 0) + c;
@@ -211,19 +235,30 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         updatePayload.self_evaluation = newSelfEvaluation;
       }
 
-      const { error: updateError } = await supabase.from('themes').update(updatePayload).eq('id', theme.id);
+      const { error: updateError } = await supabase
+        .from('themes')
+        .update(updatePayload)
+        .eq('id', theme.id)
+        .eq('user_id', session.user.id);
       if (updateError) {
         const fallbackPayload = { ...updatePayload };
         delete fallbackPayload.study_mode;
         delete fallbackPayload.self_evaluation;
-        const { error: fallbackError } = await supabase.from('themes').update(fallbackPayload).eq('id', theme.id);
+        const { error: fallbackError } = await supabase
+          .from('themes')
+          .update(fallbackPayload)
+          .eq('id', theme.id)
+          .eq('user_id', session.user.id);
         if (fallbackError) throw fallbackError;
       }
 
-      await supabase
+      const { error: prefsSyncError } = await supabase
         .from('user_preferences')
         .update({ last_sync_at: new Date().toISOString() })
         .eq('user_id', session.user.id);
+      if (prefsSyncError && import.meta.env.DEV) {
+        console.warn('[ThemeDetails] Falha ao atualizar last_sync_at:', prefsSyncError.message);
+      }
 
       await refreshUserData();
       setIsReviewing(false);
@@ -243,7 +278,10 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
     if (!theme) return;
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      if (!session?.user) {
+        showToast('Sessão expirada. Faça login novamente.', 'error');
+        return;
+      }
 
       const localDate = new Date();
       localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
@@ -259,28 +297,34 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         nextReviewDate = profile.data_prova;
       }
 
-      await supabase
+      const { error: themeError } = await supabase
         .from('themes')
         .update({
-          status: 'dominado',
           dificuldade: 'Fácil',
           srs_level: 5,
           ultima_revisao: todayStr,
           proxima_revisao: nextReviewDate,
         })
-        .eq('id', theme.id);
+        .eq('id', theme.id)
+        .eq('user_id', session.user.id);
 
-      await supabase
+      if (themeError) throw themeError;
+
+      const { error: prefsSyncError } = await supabase
         .from('user_preferences')
         .update({ last_sync_at: new Date().toISOString() })
         .eq('user_id', session.user.id);
+
+      if (prefsSyncError && import.meta.env.DEV) {
+        console.warn('[ThemeDetails] Falha ao atualizar last_sync_at:', prefsSyncError.message);
+      }
 
       await refreshUserData();
       setConfirmDominadoOpen(false);
       showToast('Tema marcado como dominado!', 'success');
       onNavigate(View.DASHBOARD);
     } catch {
-      showToast('Erro ao atualizar tema.', 'error');
+      showToast('Erro ao atualizar tema. Tente novamente.', 'error');
     }
   };
 
@@ -290,7 +334,10 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
 
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      if (!session?.user) {
+        showToast('Sessão expirada. Faça login novamente.', 'error');
+        return;
+      }
 
       const prevTotal = Math.max(0, (theme.questionsTotal || 0) - (lastReview.total_questions || 0));
       const prevCorrect = Math.max(0, (theme.questionsCorrect || 0) - (lastReview.correct_answers || 0));
@@ -308,7 +355,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
         ? new Date(secondLastReview.created_at).toISOString().split('T')[0]
         : null;
 
-      await supabase
+      const { error: themeUpdateError } = await supabase
         .from('themes')
         .update({
           total_questoes: prevTotal,
@@ -319,26 +366,43 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
           proxima_revisao: todayISO,
           ultima_revisao: prevLastReviewDate,
         })
-        .eq('id', theme.id);
+        .eq('id', theme.id)
+        .eq('user_id', session.user.id);
+      if (themeUpdateError) throw themeUpdateError;
 
-      await supabase
+      const { data: latestCompletedReview, error: fetchReviewError } = await supabase
         .from('reviews')
-        .update({ data_realizada: null, taxa_acerto: 0, dificuldade_resultante: null })
+        .select('id')
         .eq('theme_id', theme.id)
-        .eq('data_realizada', todayISO);
+        .eq('user_id', session.user.id)
+        .not('data_realizada', 'is', null)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (fetchReviewError) throw fetchReviewError;
 
-      await supabase
+      if (latestCompletedReview?.id) {
+        const { error: revertReviewError } = await supabase
+          .from('reviews')
+          .update({ data_realizada: null, taxa_acerto: 0, dificuldade_resultante: null })
+          .eq('id', latestCompletedReview.id)
+          .eq('user_id', session.user.id);
+        if (revertReviewError) throw revertReviewError;
+      }
+
+      const { error: deleteHistoryError } = await supabase
         .from('theme_reviews')
         .delete()
         .eq('id', lastReview.id)
         .eq('user_id', session.user.id);
+      if (deleteHistoryError) throw deleteHistoryError;
 
       setConfirmUndoOpen(false);
       await refreshUserData();
       showToast('Última revisão desfeita com sucesso.', 'info');
       onNavigate(View.DASHBOARD);
     } catch {
-      showToast('Erro ao desfazer revisão.', 'error');
+      showToast('Erro ao desfazer revisão. Tente novamente.', 'error');
     }
   };
 
@@ -500,7 +564,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
               <button
                 type="button"
                 onClick={() => {
-                  if (!isOnline) {
+                  if (!isOnline && !isLocalMode) {
                     showToast('Conecte-se à internet para registrar revisões.', 'warning');
                     return;
                   }
@@ -510,7 +574,7 @@ const ThemeDetails: React.FC<Props> = ({ themeId, onNavigate }) => {
                   setNewSelfEvaluation('');
                   setIsReviewing(true);
                 }}
-                className={`flex items-center justify-center rounded-xl h-12 transition-colors text-white font-display font-bold text-sm shadow-glow-primary ${!isOnline ? 'bg-slate-400 cursor-not-allowed' : 'bg-primary hover:bg-primary-dark'}`}
+                className={`flex items-center justify-center rounded-xl h-12 transition-colors text-white font-display font-bold text-sm shadow-glow-primary ${!isOnline && !isLocalMode ? 'bg-slate-400 cursor-not-allowed' : 'bg-primary hover:bg-primary-dark'}`}
               >
                 <span className="mr-2 material-symbols-outlined text-[20px]" aria-hidden="true">play_circle</span>
                 Revisar Agora

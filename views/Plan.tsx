@@ -29,6 +29,7 @@ import { ExamXRayPanel } from '../components/strategy/ExamXRayPanel';
 import { GuidedStudyModal } from '../components/strategy/GuidedStudyModal';
 import { PrevalenceBadge } from '../components/strategy/PrevalenceBadge';
 import { UpgradeModal } from '../components/UpgradeModal';
+import { subscribeStudyStoreUpdates } from '../lib/studySyncBus';
 
 interface Props {
   onNavigate: (view: View, themeId?: string) => void;
@@ -60,7 +61,7 @@ const parseTabParam = (search: string): PlanTab => {
 const Plan: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
   const location = useLocation();
   const navigate = useNavigate();
-  const { session, profile, dataVersion, refreshUserData } = useUser();
+  const { session, profile, dataVersion, refreshProfile, refreshUserData } = useUser();
   const { showToast } = useToast();
 
   const [activeTab, setActiveTab] = useState<PlanTab>(() => parseTabParam(location.search));
@@ -136,6 +137,13 @@ const Plan: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    setStrategyState(loadExamStrategy());
+    return subscribeStudyStoreUpdates(() => {
+      setStrategyState(loadExamStrategy());
+    });
+  }, [dataVersion]);
 
   useEffect(() => {
     fetchThemes();
@@ -259,12 +267,17 @@ const Plan: React.FC<Props> = ({ onNavigate, onBack, onHistory }) => {
     if (!session?.user?.id) return;
     const autoDate = getAutomaticExamDate(nextExams);
     try {
-      await supabase
+      const { error } = await supabase
         .from('user_preferences')
         .update({ data_prova: autoDate })
         .eq('user_id', session.user.id);
+      if (error) {
+        showToast('Não foi possível sincronizar a data da prova.', 'warning');
+        return;
+      }
+      await refreshProfile();
     } catch {
-      // falha silenciosa em segundo plano
+      showToast('Não foi possível sincronizar a data da prova.', 'warning');
     }
   };
 

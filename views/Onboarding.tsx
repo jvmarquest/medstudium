@@ -38,7 +38,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
     const fullCalendar = useMemo(() => resolveExamCalendar(ALL_EXAMS), []);
     const examDate = resolvedCalendar.primaryExamDate;
 
-    const [specialties, setSpecialties] = useState<string[]>(['Clínica Médica', 'Cirurgia Geral', 'Ginecologia / Obstetrícia', 'Pediatria', 'Preventiva']);
+    const [specialties, setSpecialties] = useState<string[]>(['Clínica Médica', 'Cirurgia Geral', 'Ginecologia e Obstetrícia', 'Pediatria', 'Medicina Preventiva']);
     const [studyDays, setStudyDays] = useState('5 dias');
     const [sex, setSex] = useState<'M' | 'F' | null>(null);
     const [fullName, setFullName] = useState('');
@@ -121,8 +121,6 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
         setHasError(false);
         let success = false;
 
-        console.log('[onboarding] start');
-
         // Timeout helper
         const withTimeout = <T,>(promise: Promise<T>, ms: number = 12000): Promise<T> => {
             return Promise.race([
@@ -134,51 +132,26 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
         };
 
         try {
-            const { data: { user } } = await withTimeout(Promise.resolve(supabase.auth.getUser()));
-            if (!user) {
-                console.error('[onboarding] User not authenticated');
-                throw new Error("User not authenticated");
+            const { data: { user }, error: authError } = await withTimeout(Promise.resolve(supabase.auth.getUser()));
+            if (authError || !user) {
+                throw new Error("Sessão expirada. Faça login novamente.");
             }
-
-            console.log('[onboarding] validate inputs ok');
 
             const days = parseInt(studyDays) || 5;
 
-            const priorities: Record<string, string> = {}; // Deprecated
-
-            console.log('[onboarding] saving preferences...');
-
-            console.log('[onboarding] === DIAGNOSTIC LOG: SAVE ATTEMPT ===');
-            console.log('[onboarding] User ID:', user.id);
-            console.log('[onboarding] Payload to Save:', {
-                data_prova: examDate,
-                dias_disponiveis_semana: days,
-                especialidades: specialties,
-                nome: fullName,
-                sexo: sex || 'M'
-            });
-
-            // Explicitly specify onConflict: 'user_id' to ensure 1 row per user.
-
-            // --- PROFILE UPDATE START ---
-            const now = new Date();
-            const profileUpdate = {
-                onboarding_completed: true,
-                onboarding_completed_at: now.toISOString()
-            };
-
             // Update PROFILES table with onboarding status (billing/trial columns protected by server trigger)
-            console.log('[onboarding] Updating profiles table with:', profileUpdate);
-            const { error: profileError } = await supabase.from('profiles').upsert({
-                id: user.id,
-                ...profileUpdate
-            });
+            const now = new Date();
+            const { error: profileError } = await withTimeout(Promise.resolve(
+                supabase.from('profiles').upsert({
+                    id: user.id,
+                    onboarding_completed: true,
+                    onboarding_completed_at: now.toISOString(),
+                })
+            ));
 
             if (profileError) {
-                console.error('[onboarding] Error updating profiles:', profileError);
                 throw profileError;
             }
-            // --- PROFILE UPDATE END ---
 
             const safeName =
                 fullName.trim() ||
@@ -210,53 +183,30 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
             const currentStrategy = loadExamStrategy();
             saveExamStrategy({ ...currentStrategy, selectedExams });
 
-            // B) Verification Fetch regarding the previous logs
-            // ... (keeping verification fetch if desired for debug, but the upsert .select() already returns valid data)
-            // I'll keep the logs I made before as they are useful.
-            console.log('[onboarding] preferences saved ok (verified via select().single())');
-
-            // B) Verification Fetch
-            console.log('[onboarding] Verifying persistence...');
-            const { data: verificationData, error: verError } = await supabase
-                .from('user_preferences')
-                .select('*')
-                .eq('user_id', user.id)
-                .single();
-
-            console.log('[onboarding] Verification Fetch Result:', { verificationData, verError });
-
-
-            console.log('[onboarding] preferences saved ok');
-
             // --- RECONCILIATION: Sanitize Orphaned Themes ---
-            console.log('[onboarding] reconciling themes with new specialties...');
             if (specialties.length > 0) {
+                const quotedSpecialties = `(${specialties
+                    .map((s) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`)
+                    .join(',')})`;
                 const { error: recError } = await supabase
                     .from('themes')
                     .update({ grande_area: 'Não Categorizado' })
                     .eq('user_id', user.id)
-                    .not('grande_area', 'in', specialties);
+                    .not('grande_area', 'in', quotedSpecialties);
 
-                if (recError) {
-                    console.warn('[onboarding] Reconciliation warning (non-fatal):', recError);
-                } else {
-                    console.log('[onboarding] themes reconciled successfully');
+                if (recError && import.meta.env.DEV) {
+                    console.warn('[onboarding] Reconciliation warning (non-fatal):', recError.message);
                 }
             }
-
-            console.log('[onboarding] completed successfully');
 
             success = true;
         } catch (error: any) {
             setHasError(true);
             showToast(error?.message || 'Não foi possível salvar suas preferências. Tente novamente.', 'error');
         } finally {
-            console.log('[onboarding] cleanup loading state');
             setLoading(false);
             if (success) {
-                console.log('[onboarding] refreshing profile cache');
                 await refreshProfile();
-                console.log('[onboarding] navigate home');
                 onNavigate(View.DASHBOARD);
             }
         }
@@ -413,9 +363,9 @@ const Onboarding: React.FC<OnboardingProps> = ({ onNavigate }) => {
                     { label: 'Clínica Médica', icon: 'stethoscope' },
                     { label: 'Cirurgia Geral', icon: 'content_cut' },
                     { label: 'Pediatria', icon: 'child_care' },
-                    { label: 'Ginecologia / Obstetrícia', icon: 'female' },
-                    { label: 'Preventiva', icon: 'health_and_safety' },
-                    ...specialties.filter(s => !['Clínica Médica', 'Cirurgia Geral', 'Pediatria', 'Ginecologia / Obstetrícia', 'Preventiva'].includes(s)).map(s => ({ label: s, icon: 'bookmark' }))
+                    { label: 'Ginecologia e Obstetrícia', icon: 'female' },
+                    { label: 'Medicina Preventiva', icon: 'health_and_safety' },
+                    ...specialties.filter(s => !['Clínica Médica', 'Cirurgia Geral', 'Pediatria', 'Ginecologia e Obstetrícia', 'Medicina Preventiva'].includes(s)).map(s => ({ label: s, icon: 'bookmark' }))
                 ].map(item => {
                     const isSelected = specialties.includes(item.label);
                     return (

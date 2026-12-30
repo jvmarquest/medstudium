@@ -12,11 +12,17 @@ import { exportUserData, downloadJsonFile, deleteUserAccount, importFullBackup }
 import { fetchDiskHealth, syncLocalStorageToDiskNow, type DiskHealthInfo } from '../lib/localDiskSync';
 import {
   ALL_EXAMS,
+  clearExamStrategy,
   loadExamStrategy,
   resolveExamCalendar,
   saveExamStrategy,
   type ExamId,
 } from '../lib/examIntelligence';
+import { clearCloudStudyData } from '../lib/cloudStudySync';
+import { clearMockExams } from '../lib/mockExams';
+import { clearFocusSessions } from '../lib/achievements';
+import { clearSkippedLessonsToday } from '../lib/guidedStudy';
+import { subscribeStudyStoreUpdates } from '../lib/studySyncBus';
 
 interface Props {
   onNavigate: (view: View, themeId?: string) => void;
@@ -29,7 +35,7 @@ const MAX_SPECIALTIES = 20;
 const MAX_SPECIALTY_LENGTH = 50;
 
 const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHistory }) => {
-  const { profile, refreshProfile, refreshUserData } = useUser();
+  const { profile, dataVersion, refreshProfile, refreshUserData } = useUser();
   const { showToast } = useToast();
 
   const [isEditingProfile, setIsEditingProfile] = useState(false);
@@ -44,6 +50,13 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
     [strategyState.selectedExams]
   );
 
+  useEffect(() => {
+    setStrategyState(loadExamStrategy());
+    return subscribeStudyStoreUpdates(() => {
+      setStrategyState(loadExamStrategy());
+    });
+  }, [dataVersion]);
+
   const handleToggleTargetExam = async (examId: ExamId) => {
     const current = strategyState.selectedExams;
     if (current.includes(examId) && current.length === 1) {
@@ -53,18 +66,26 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
     const nextExams = current.includes(examId)
       ? current.filter((e) => e !== examId)
       : [...current, examId];
+    const nextCalendar = resolveExamCalendar(nextExams);
+    const { data: { user }, error: authError } = await supabase.auth.getUser();
+    if (authError || !user) {
+      showToast('Sessão expirada. Faça login novamente.', 'error');
+      return;
+    }
+
+    const { error: prefsError } = await supabase
+      .from('user_preferences')
+      .update({ data_prova: nextCalendar.primaryExamDate })
+      .eq('user_id', user.id);
+
+    if (prefsError) {
+      showToast('Erro ao atualizar data da prova. Tente novamente.', 'error');
+      return;
+    }
+
     const nextState = saveExamStrategy({ ...strategyState, selectedExams: nextExams });
     setStrategyState(nextState);
-
-    const nextCalendar = resolveExamCalendar(nextExams);
-    const { data: { user } } = await supabase.auth.getUser();
-    if (user) {
-      await supabase
-        .from('user_preferences')
-        .update({ data_prova: nextCalendar.primaryExamDate })
-        .eq('user_id', user.id);
-      await refreshProfile();
-    }
+    await refreshProfile();
     showToast(
       `Provas-alvo atualizadas! Próxima data: ${new Date(`${nextCalendar.primaryExamDate}T00:00:00`).toLocaleDateString('pt-BR')} (${nextCalendar.primaryExam.examId}).`,
       'success'
@@ -264,27 +285,39 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
       return;
     }
     setLoading(true);
+    try {
+      const { error: authError } = await supabase.auth.updateUser({
+        data: { full_name: cleaned },
+      });
+      if (authError) {
+        showToast('Erro ao atualizar perfil.', 'error');
+        return;
+      }
 
-    const { error: authError } = await supabase.auth.updateUser({
-      data: { full_name: cleaned },
-    });
+      const { data: { user }, error: userError } = await supabase.auth.getUser();
+      if (userError || !user) {
+        showToast('Sessão expirada. Faça login novamente.', 'error');
+        return;
+      }
 
-    const { data: { user } } = await supabase.auth.getUser();
-    if (user) {
-      await supabase
+      const { error: prefsError } = await supabase
         .from('user_preferences')
         .upsert({ user_id: user.id, nome: cleaned });
-    }
 
-    if (authError) {
-      showToast('Erro ao atualizar perfil.', 'error');
-    } else {
+      if (prefsError) {
+        showToast('Erro ao salvar nome de exibição.', 'error');
+        return;
+      }
+
       setDisplayName(cleaned);
       await refreshProfile();
       setIsEditingProfile(false);
       showToast('Perfil atualizado!', 'success');
+    } catch {
+      showToast('Erro ao atualizar perfil.', 'error');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   const handleExportData = async () => {
@@ -331,61 +364,68 @@ const Settings: React.FC<Props> = ({ onNavigate, isDarkMode, onToggleTheme, onHi
 
   const handleResetApp = async () => {
     setLoading(true);
-    const { data: { user } } = await supabase.auth.getUser();
-
-    if (user) {
-      try {
-        const { data: userThemes, error: fetchError } = await supabase
-          .from('themes')
-          .select('id')
-          .eq('user_id', user.id);
-
-        if (fetchError) throw fetchError;
-        const themeIds = userThemes?.map((t) => t.id) || [];
-
-        if (themeIds.length > 0) {
-          const { error: historyError } = await supabase
-            .from('theme_reviews')
-            .delete()
-            .eq('user_id', user.id)
-            .in('theme_id', themeIds);
-          if (historyError) throw historyError;
-
-          const { error: reviewsError } = await supabase
-            .from('reviews')
-            .delete()
-            .eq('user_id', user.id)
-            .in('theme_id', themeIds);
-          if (reviewsError) throw reviewsError;
-
-          const { error: themesError } = await supabase
-            .from('themes')
-            .delete()
-            .eq('user_id', user.id)
-            .in('id', themeIds);
-          if (themesError) throw themesError;
-        }
-
-        const { error: prefsError } = await supabase
-          .from('user_preferences')
-          .update({ onboarding_completed: false })
-          .eq('user_id', user.id);
-
-        const { error: profileError } = await supabase
-          .from('profiles')
-          .update({ onboarding_completed: false })
-          .eq('id', user.id);
-
-        if (prefsError || profileError) throw prefsError || profileError;
-
-        await refreshProfile();
-        setIsResetting(false);
-        showToast('Progresso resetado. Você pode refazer o onboarding.', 'success');
-      } catch {
-        showToast('Erro ao resetar progresso. Tente novamente.', 'error');
+    try {
+      const { data: { user }, error: userError } = await supabase.auth.getUser();
+      if (userError || !user) {
+        showToast('Sessão expirada. Faça login novamente.', 'error');
+        return;
       }
+
+      const { error: historyError } = await supabase
+        .from('theme_reviews')
+        .delete()
+        .eq('user_id', user.id);
+      if (historyError) throw historyError;
+
+      const { error: reviewsError } = await supabase
+        .from('reviews')
+        .delete()
+        .eq('user_id', user.id);
+      if (reviewsError) throw reviewsError;
+
+      const { error: themesError } = await supabase
+        .from('themes')
+        .delete()
+        .eq('user_id', user.id);
+      if (themesError) throw themesError;
+
+      const { error: prefsError } = await supabase
+        .from('user_preferences')
+        .update({ onboarding_completed: false })
+        .eq('user_id', user.id);
+
+      const { error: profileError } = await supabase
+        .from('profiles')
+        .update({ onboarding_completed: false })
+        .eq('id', user.id);
+
+      if (prefsError || profileError) throw prefsError || profileError;
+
+      if (!isLocalMode) {
+        try {
+          await clearCloudStudyData(user.id);
+        } catch (cloudErr) {
+          if (import.meta.env.DEV) {
+            console.warn('[Settings] Falha ao limpar dados de estudo na nuvem:', cloudErr);
+          }
+          showToast('Progresso principal resetado, mas houve falha ao limpar dados complementares na nuvem.', 'warning');
+        }
+      }
+
+      clearExamStrategy();
+      clearMockExams();
+      clearFocusSessions();
+      clearSkippedLessonsToday();
+      setStrategyState(loadExamStrategy());
+
+      await refreshProfile();
+      setIsResetting(false);
+      showToast('Progresso resetado. Você pode refazer o onboarding.', 'success');
+    } catch {
+      showToast('Erro ao resetar progresso. Tente novamente.', 'error');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   const handleRedoOnboarding = async () => {

@@ -2,6 +2,8 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { supabase } from '../supabase';
 import { Session } from '@supabase/supabase-js';
 import { isUserPremium } from '../lib/premiumUtils';
+import { clearStudyDataOnLogout, hydrateStudyDataFromCloud } from '../lib/cloudStudySync';
+import { recordUserConsent } from '../lib/lgpd';
 
 export interface UserProfile {
     nome?: string;
@@ -75,14 +77,73 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const [loading, setLoading] = useState(true);
     const [profileError, setProfileError] = useState<string | null>(null);
     const [trialExpiresAt, setTrialExpiresAt] = useState<string | null>(null);
+    const [dataVersion, setDataVersion] = useState(0);
     const lastFocusRefreshRef = useRef<number>(0);
+    const consentCheckedUserRef = useRef<string | null>(null);
+    const hydratedUserRef = useRef<string | null>(null);
+    const fetchSeqRef = useRef<number>(0);
 
     const isPremium = React.useMemo(() => {
         return isUserPremium(profile);
     }, [profile]);
 
-    const fetchProfile = useCallback(async (currentSession: Session | null) => {
+    const ensureConsentRecorded = useCallback(async (currentSession: Session) => {
+        const userId = currentSession.user.id;
+        if (consentCheckedUserRef.current === userId) return;
+        consentCheckedUserRef.current = userId;
+
+        try {
+            const { data: existingConsent, error: consentError } = await supabase
+                .from('user_consents')
+                .select('id')
+                .eq('user_id', userId)
+                .eq('accepted', true)
+                .limit(1)
+                .maybeSingle();
+
+            if (consentError) {
+                consentCheckedUserRef.current = null;
+                if (import.meta.env.DEV) {
+                    console.warn('[UserContext] Failed to verify consent:', consentError.message);
+                }
+                return;
+            }
+
+            if (existingConsent) return;
+
+            const meta = currentSession.user.user_metadata || {};
+            const appMeta = currentSession.user.app_metadata || {};
+            const provider = typeof appMeta.provider === 'string' ? appMeta.provider.toLowerCase() : '';
+            const providers = Array.isArray(appMeta.providers)
+                ? appMeta.providers.map((p: unknown) => String(p).toLowerCase())
+                : [];
+            const isOAuth =
+                provider === 'google' ||
+                (provider !== '' && provider !== 'email') ||
+                providers.some((p: string) => p !== '' && p !== 'email');
+            const hasTermsAcceptedAt = Boolean(meta.terms_accepted_at);
+
+            if (hasTermsAcceptedAt || isOAuth) {
+                await recordUserConsent({ source: isOAuth && !hasTermsAcceptedAt ? 'oauth' : 'signup' });
+            }
+        } catch (err) {
+            consentCheckedUserRef.current = null;
+            if (import.meta.env.DEV) {
+                console.warn('[UserContext] Background consent check error:', err);
+            }
+        }
+    }, []);
+
+    const fetchProfile = useCallback(async (
+        currentSession: Session | null,
+        options?: { forceHydrate?: boolean }
+    ) => {
+        const seq = ++fetchSeqRef.current;
+
         if (!currentSession?.user) {
+            consentCheckedUserRef.current = null;
+            hydratedUserRef.current = null;
+            clearStudyDataOnLogout();
             setProfile(null);
             setSubscription(null);
             setTrialExpiresAt(null);
@@ -91,9 +152,19 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
             return;
         }
 
+        const userId = currentSession.user.id;
+        const switchedUser = hydratedUserRef.current !== null && hydratedUserRef.current !== userId;
+        const shouldHydrate = options?.forceHydrate === true || hydratedUserRef.current !== userId;
+
+        if (switchedUser) {
+            consentCheckedUserRef.current = null;
+            setProfile(null);
+            setSubscription(null);
+            setTrialExpiresAt(null);
+        }
+
         try {
             setProfileError(null);
-            const userId = currentSession.user.id;
 
             // 1. Fetch Core Profile
             let { data: coreProfile, error: coreError } = await supabase
@@ -102,12 +173,19 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 .eq('id', userId)
                 .maybeSingle() as any;
 
-            if (coreError && import.meta.env.DEV) {
-                console.warn('[UserContext] Error fetching profile:', coreError.message);
+            if (seq !== fetchSeqRef.current) return;
+
+            if (coreError) {
+                if (import.meta.env.DEV) {
+                    console.warn('[UserContext] Error fetching profile:', coreError.message);
+                }
+                setProfileError('Não foi possível carregar seu perfil.');
+                setLoading(false);
+                return;
             }
 
             // 2. Auto-create Profile if missing
-            if (!coreProfile && !coreError) {
+            if (!coreProfile) {
                 const { data: newProfile, error: createError } = await supabase
                     .from('profiles')
                     .insert({
@@ -117,11 +195,19 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     .select('trial_expires_at, onboarding_completed, plan, subscription_status, is_premium, current_period_end, trial_started_at')
                     .single();
 
+                if (seq !== fetchSeqRef.current) return;
+
                 if (createError) {
                     const { error: authError } = await supabase.auth.getUser();
+                    if (seq !== fetchSeqRef.current) return;
                     if (authError) {
                         await supabase.auth.signOut();
+                        clearStudyDataOnLogout();
                         setSession(null);
+                        setProfile(null);
+                        setSubscription(null);
+                        setTrialExpiresAt(null);
+                        setProfileError(null);
                         setLoading(false);
                         return;
                     }
@@ -129,11 +215,11 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
                         console.error('[UserContext] Failed to create profile:', createError.message);
                     }
                     setProfileError('Não foi possível carregar seu perfil.');
-                } else {
-                    coreProfile = newProfile;
+                    setLoading(false);
+                    return;
                 }
-            } else if (coreError) {
-                setProfileError('Não foi possível carregar seu perfil.');
+
+                coreProfile = newProfile;
             }
 
             // 3. Update State from Core Profile
@@ -141,11 +227,17 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const isOnboardingCompleted = coreProfile?.onboarding_completed === true;
 
             // 4. Fetch User Preferences
-            const { data } = await supabase
+            const { data, error: prefsError } = await supabase
                 .from('user_preferences')
                 .select('*')
                 .eq('user_id', userId)
                 .maybeSingle();
+
+            if (seq !== fetchSeqRef.current) return;
+
+            if (prefsError && import.meta.env.DEV) {
+                console.warn('[UserContext] Error fetching user_preferences:', prefsError.message);
+            }
 
             if (data) {
                 const parsedSpecialties = parseSpecialties(data.especialidades);
@@ -176,6 +268,7 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     if (syncErr && import.meta.env.DEV) {
                         console.warn('[UserContext] Failed to sync name:', syncErr.message);
                     }
+                    if (seq !== fetchSeqRef.current) return;
                     setProfile({ ...finalProfile, nome: metaName.trim() });
                 } else {
                     setProfile(finalProfile);
@@ -201,38 +294,55 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     }
                     defaultProfile.nome = metaName.trim();
                 }
+                if (seq !== fetchSeqRef.current) return;
                 setProfile(defaultProfile);
             }
 
             // 5. Fetch Subscription
-            const { data: subData } = await supabase
+            const { data: subData, error: subError } = await supabase
                 .from('subscriptions')
                 .select('status, plan, expires_at')
                 .eq('user_id', userId)
                 .maybeSingle();
 
+            if (seq !== fetchSeqRef.current) return;
+
+            if (subError && import.meta.env.DEV) {
+                console.warn('[UserContext] Error fetching subscription:', subError.message);
+            }
             setSubscription(subData || null);
+
+            // 6. Hydrate cloud study stores (exam strategy, mock exams, focus sessions)
+            if (shouldHydrate) {
+                await hydrateStudyDataFromCloud(userId, { force: options?.forceHydrate === true });
+                if (seq !== fetchSeqRef.current) return;
+                hydratedUserRef.current = userId;
+                setDataVersion(prev => prev + 1);
+            }
+
+            // 7. Check LGPD consent idempotently once per user session in background
+            void ensureConsentRecorded(currentSession);
         } catch (err) {
+            if (seq !== fetchSeqRef.current) return;
             if (import.meta.env.DEV) {
                 console.error('[UserContext] Error fetching data:', err);
             }
             setProfileError('Erro ao sincronizar dados da conta.');
         } finally {
-            setLoading(false);
+            if (seq === fetchSeqRef.current) {
+                setLoading(false);
+            }
         }
-    }, []);
-
-    const [dataVersion, setDataVersion] = useState(0);
+    }, [ensureConsentRecorded]);
 
     const refreshUserData = useCallback(async () => {
         setLoading(true);
-        setDataVersion(prev => prev + 1);
         try {
             const { data: { session: currentSession } } = await supabase.auth.getSession();
             if (currentSession) {
-                await fetchProfile(currentSession);
+                await fetchProfile(currentSession, { forceHydrate: true });
             } else {
-                setLoading(false);
+                await fetchProfile(null);
             }
         } catch (e) {
             if (import.meta.env.DEV) {

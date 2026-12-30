@@ -12,6 +12,8 @@ import {
 import type { ExamId, TargetAccuracy } from '../../lib/examIntelligence';
 import type { MedcofArea } from '../../lib/medcofSchedule';
 import { MockExamModal } from './MockExamModal';
+import { useUser } from '../../contexts/UserContext';
+import { subscribeStudyStoreUpdates } from '../../lib/studySyncBus';
 
 interface MockExamsPanelProps {
   selectedExams: ExamId[];
@@ -42,6 +44,7 @@ export const MockExamsPanel: React.FC<MockExamsPanelProps> = ({
   onPresetConsumed,
 }) => {
   const { showToast } = useToast();
+  const { dataVersion } = useUser();
 
   const [exams, setExams] = useState<MockExamEntry[]>(() => loadMockExams());
   const [institutionFilter, setInstitutionFilter] = useState('Todas');
@@ -49,6 +52,13 @@ export const MockExamsPanel: React.FC<MockExamsPanelProps> = ({
   const [editingExam, setEditingExam] = useState<MockExamEntry | null>(null);
   const [modalPreset, setModalPreset] = useState<Partial<AddMockExamInput> | null>(null);
   const [deletingExam, setDeletingExam] = useState<MockExamEntry | null>(null);
+
+  useEffect(() => {
+    setExams(loadMockExams());
+    return subscribeStudyStoreUpdates(() => {
+      setExams(loadMockExams());
+    });
+  }, [dataVersion]);
 
   useEffect(() => {
     if (initialPreset) {

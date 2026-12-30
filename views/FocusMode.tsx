@@ -51,27 +51,37 @@ const FocusMode: React.FC<Props> = ({ onNavigate, onExit }) => {
   // Checklist real de temas pendentes/atrasados
   const [tasks, setTasks] = useState<PendingTask[]>([]);
   const [loadingTasks, setLoadingTasks] = useState(true);
+  const [tasksError, setTasksError] = useState<string | null>(null);
 
   useEffect(() => {
     const loadPendingThemes = async () => {
       if (!session?.user) {
         setTasks([]);
+        setTasksError(null);
         setLoadingTasks(false);
         return;
       }
       setLoadingTasks(true);
+      setTasksError(null);
       try {
         const localDate = new Date();
         localDate.setMinutes(localDate.getMinutes() - localDate.getTimezoneOffset());
         const todayStr = localDate.toISOString().split('T')[0];
 
-        const { data } = await supabase
+        const { data, error } = await supabase
           .from('themes')
           .select('id, nome, especialidade, dificuldade, proxima_revisao')
           .eq('user_id', session.user.id)
           .lte('proxima_revisao', todayStr)
           .order('proxima_revisao', { ascending: true })
           .limit(6);
+
+        if (error) {
+          setTasks([]);
+          setTasksError('Não foi possível carregar os temas pendentes.');
+          showToast('Erro ao carregar temas pendentes no Modo Foco.', 'error');
+          return;
+        }
 
         if (data) {
           setTasks(
@@ -83,12 +93,16 @@ const FocusMode: React.FC<Props> = ({ onNavigate, onExit }) => {
             }))
           );
         }
+      } catch {
+        setTasks([]);
+        setTasksError('Não foi possível carregar os temas pendentes.');
+        showToast('Erro ao carregar temas pendentes no Modo Foco.', 'error');
       } finally {
         setLoadingTasks(false);
       }
     };
     loadPendingThemes();
-  }, [session?.user]);
+  }, [session?.user, showToast]);
 
   useEffect(() => {
     if (secondsLeft > 0) {
@@ -273,6 +287,10 @@ const FocusMode: React.FC<Props> = ({ onNavigate, onExit }) => {
                 {[1, 2].map((i) => (
                   <div key={i} className="h-14 rounded-xl bg-card-dark animate-pulse" />
                 ))}
+              </div>
+            ) : tasksError ? (
+              <div role="alert" className="text-center py-4 text-primary-light text-sm">
+                {tasksError}
               </div>
             ) : tasks.length === 0 ? (
               <div className="text-center py-4 text-text-muted-dark text-sm">

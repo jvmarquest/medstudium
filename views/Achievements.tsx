@@ -15,6 +15,7 @@ import {
   type AchievementThemeRow,
   type FocusSessionEntry,
 } from '../lib/achievements';
+import { subscribeStudyStoreUpdates } from '../lib/studySyncBus';
 
 interface Props {
   onNavigate: (view: View) => void;
@@ -55,25 +56,30 @@ const Achievements: React.FC<Props> = ({ onNavigate, onHistory }) => {
       const themesList = (themesData || []) as AchievementThemeRow[];
       setThemes(themesList);
 
-      const themeIds = themesList.map((t) => t.id).filter(Boolean);
-      if (themeIds.length > 0) {
-        const { data: reviewsData, error: reviewsError } = await supabase
-          .from('reviews')
-          .select('id, theme_id, data_realizada, taxa_acerto')
-          .in('theme_id', themeIds)
-          .not('data_realizada', 'is', null);
+      const { data: reviewsData, error: reviewsError } = await supabase
+        .from('reviews')
+        .select('id, theme_id, data_realizada, taxa_acerto')
+        .eq('user_id', userId)
+        .not('data_realizada', 'is', null);
 
-        if (reviewsError) throw reviewsError;
-        setReviews((reviewsData || []) as AchievementReviewRow[]);
-      } else {
-        setReviews([]);
-      }
+      if (reviewsError) throw reviewsError;
+      setReviews((reviewsData || []) as AchievementReviewRow[]);
     } catch {
       setError('Não foi possível carregar suas conquistas agora.');
     } finally {
       setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    const syncStores = () => {
+      setStrategyState(loadExamStrategy());
+      setMockExams(loadMockExams());
+      setFocusSessions(loadFocusSessions());
+    };
+    syncStores();
+    return subscribeStudyStoreUpdates(syncStores);
+  }, [dataVersion]);
 
   useEffect(() => {
     setStrategyState(loadExamStrategy());

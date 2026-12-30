@@ -29,6 +29,7 @@ import { AreaBreakdownCard } from '../components/analytics/AreaBreakdownCard';
 import { FocusThemesCard } from '../components/analytics/FocusThemesCard';
 import { MockExamsPanel } from '../components/exams/MockExamsPanel';
 import type { AddMockExamInput } from '../lib/mockExams';
+import { subscribeStudyStoreUpdates } from '../lib/studySyncBus';
 
 type AnalyticsTab = 'temas' | 'simulados';
 
@@ -113,25 +114,27 @@ const Analytics: React.FC<Props> = ({ onNavigate, onHistory }) => {
       const themesList: AnalyticsThemeRow[] = themesData || [];
       setRawThemes(themesList);
 
-      const themeIds = themesList.map((t) => t.id).filter(Boolean);
-      if (themeIds.length > 0) {
-        const { data: reviewsData, error: reviewsError } = await supabase
-          .from('reviews')
-          .select('id, theme_id, data_prevista, data_realizada, taxa_acerto, dificuldade_resultante')
-          .in('theme_id', themeIds)
-          .not('data_realizada', 'is', null);
+      const { data: reviewsData, error: reviewsError } = await supabase
+        .from('reviews')
+        .select('id, theme_id, data_prevista, data_realizada, taxa_acerto, dificuldade_resultante')
+        .eq('user_id', userId)
+        .not('data_realizada', 'is', null);
 
-        if (reviewsError) throw reviewsError;
-        setRawReviews((reviewsData || []) as AnalyticsReviewRow[]);
-      } else {
-        setRawReviews([]);
-      }
+      if (reviewsError) throw reviewsError;
+      setRawReviews((reviewsData || []) as AnalyticsReviewRow[]);
     } catch {
       setError('Não foi possível carregar suas estatísticas.');
     } finally {
       setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    setStrategyState(loadExamStrategy());
+    return subscribeStudyStoreUpdates(() => {
+      setStrategyState(loadExamStrategy());
+    });
+  }, [dataVersion]);
 
   useEffect(() => {
     const userId = session?.user?.id;
